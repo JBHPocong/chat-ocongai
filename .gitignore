@@ -1,0 +1,22 @@
+# Local development and operating-system files
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.swp
+*.swo
+*~
+
+# Secrets and local environment files
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.keystore
+
+# Local build output (release binaries belong in GitHub Releases)
+dist/
+build/
+out/
