@@ -1,0 +1,204 @@
+name: Build Rust Core & Supertonic 3 Native (Linux | Windows | Android)
+
+# Root CI workflow for building Chat OcongAI Rust Core & Supertonic 3 native artifacts.
+# Preserves:
+# - Existing release-all.yml untouched
+# - Desktop App ID: com.chatocong.desktop
+# - Android Application ID: com.chatocong
+# - Permanent Android signing SHA-1: 21:5B:D3:AE:F2:EE:AD:CE:F8:95:1C:EF:2D:11:21:B6:0E:54:F8:93
+# - Only Piper offline TTS is replaced (strictly by Supertone/supertonic-3, never v1/v2).
+
+on:
+  workflow_dispatch:
+    inputs:
+      enable_onnx_feature:
+        description: 'Build Rust crates with --features onnx (dynamic ONNX Runtime loader)'
+        required: false
+        default: true
+        type: boolean
+      ort_version:
+        description: 'ONNX Runtime release version to bundle with Desktop artifacts'
+        required: false
+        default: '1.32.0'
+        type: string
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_VERSION: stable
+  SUPERTONIC3_REPO: Supertone/supertonic-3
+
+jobs:
+  rust-test:
+    name: Rust Workspace Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('rust/Cargo.toml', 'rust/crates/*/Cargo.toml') }}
+
+      - name: Run cargo test & clippy
+        working-directory: rust
+        run: |
+          cargo test --workspace
+          cargo clippy --workspace --all-targets -- -D warnings
+
+  build-linux-x64:
+    name: Build Linux x64 (ocong-supertonic-cli + libocong_platform.so + libonnxruntime.so)
+    needs: rust-test
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Cache Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          key: linux-x64-cargo-${{ hashFiles('rust/Cargo.toml', 'rust/crates/*/Cargo.toml') }}
+
+      - name: Build release binaries
+        working-directory: rust
+        run: |
+          FEATURES=""
+          if [ "${{ inputs.enable_onnx_feature }}" != "false" ]; then
+            FEATURES="--features onnx"
+          fi
+          cargo build --release --target x86_64-unknown-linux-gnu -p ocong-supertonic-cli -p ocong-platform $FEATURES
+
+      - name: Download ONNX Runtime Linux x64 shared library
+        if: ${{ inputs.enable_onnx_feature != 'false' }}
+        run: |
+          ORT_VER="${{ inputs.ort_version || '1.32.0' }}"
+          mkdir -p dist/linux-x64/lib
+          curl -sSL -f -o /tmp/ort.tgz "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VER}/onnxruntime-linux-x64-${ORT_VER}.tgz"
+          tar -xzf /tmp/ort.tgz -C /tmp
+          cp -a /tmp/onnxruntime-linux-x64-${ORT_VER}/lib/libonnxruntime.so* dist/linux-x64/lib/
+          cp rust/target/x86_64-unknown-linux-gnu/release/ocong-supertonic-cli dist/linux-x64/
+          cp rust/target/x86_64-unknown-linux-gnu/release/libocong_platform.so dist/linux-x64/
+
+      - name: Upload Linux x64 native artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ocong-rust-linux-x64
+          path: |
+            rust/target/x86_64-unknown-linux-gnu/release/ocong-supertonic-cli
+            rust/target/x86_64-unknown-linux-gnu/release/libocong_platform.so
+            dist/linux-x64/lib/libonnxruntime.so*
+
+  build-windows-x64:
+    name: Build Windows x64 (ocong-supertonic-cli.exe + ocong_platform.dll + onnxruntime.dll)
+    needs: rust-test
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          key: windows-x64-cargo-${{ hashFiles('rust/Cargo.toml', 'rust/crates/*/Cargo.toml') }}
+
+      - name: Build release binaries
+        working-directory: rust
+        shell: pwsh
+        run: |
+          $extra = @()
+          if ("${{ inputs.enable_onnx_feature }}" -ne "false") {
+            $extra = @("--features", "onnx")
+          }
+          cargo build --release --target x86_64-pc-windows-msvc -p ocong-supertonic-cli -p ocong-platform @extra
+
+      - name: Download ONNX Runtime Windows x64 DLL
+        if: ${{ inputs.enable_onnx_feature != 'false' }}
+        shell: pwsh
+        run: |
+          $ver = "${{ inputs.ort_version }}"
+          if (-not $ver) { $ver = "1.32.0" }
+          New-Item -ItemType Directory -Force -Path dist/win-x64 | Out-Null
+          $zip = "$env:TEMP\ort-win-x64.zip"
+          Invoke-WebRequest -Uri "https://github.com/microsoft/onnxruntime/releases/download/v$ver/onnxruntime-win-x64-$ver.zip" -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath "$env:TEMP\ort-win" -Force
+          Copy-Item "$env:TEMP\ort-win\onnxruntime-win-x64-$ver\lib\onnxruntime.dll" "dist/win-x64/"
+
+      - name: Upload Windows x64 native artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ocong-rust-windows-x64
+          path: |
+            rust/target/x86_64-pc-windows-msvc/release/ocong-supertonic-cli.exe
+            rust/target/x86_64-pc-windows-msvc/release/ocong_platform.dll
+            dist/win-x64/onnxruntime.dll
+
+  build-android-ndk:
+    name: Build Android NDK JNI (arm64-v8a + armeabi-v7a)
+    needs: rust-test
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust Android targets
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: aarch64-linux-android,armv7-linux-androideabi
+
+      - name: Setup Android NDK
+        uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r27c
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Build libocong_platform.so for arm64-v8a and armeabi-v7a
+        working-directory: rust
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          FEATURES="android-jni"
+          if [ "${{ inputs.enable_onnx_feature }}" != "false" ]; then
+            FEATURES="android-jni,onnx"
+          fi
+          cargo ndk -t arm64-v8a -t armeabi-v7a -o ../apk/app/src/main/jniLibs \
+            build --release -p ocong-platform --features "$FEATURES"
+
+      - name: Upload Android native .so artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ocong-rust-android-jnilibs
+          path: apk/app/src/main/jniLibs/**/*.so
