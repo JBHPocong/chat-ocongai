@@ -2,17 +2,47 @@ name: Build Rust Core & Supertonic 3 Native (Linux | Windows | Android)
 
 # Mengikuti arsitektur CI/CD dual-repo JBHPocong/chat-ocong -> JBHPocong/chat-ocongai
 # sesuai referensi migration/chat-ocongai/.github/workflows/release-all.yml.
-#
-# Pengaman arsitektur:
-# - Private Source Repo : JBHPocong/chat-ocong (checkout via PRIVATE_REPO_TOKEN)
-# - Public Build Repo   : JBHPocong/chat-ocongai (workflow & artifacts publik)
-# - Seluruh platform mengunci satu commit SHA privat yang sama dari job prepare-source
-# - Desktop App ID      : com.chatocong.desktop
-# - Android App ID      : com.chatocong
-# - Signing SHA-1       : 21:5B:D3:AE:F2:EE:AD:CE:F8:95:1C:EF:2D:11:21:B6:0E:54:F8:93
-# - Hanya Piper offline TTS yang diganti oleh Supertone/supertonic-3 (bukan v1/v2)
+# Dapat dijalankan mandiri (workflow_dispatch / repository_dispatch) maupun dipanggil
+# langsung oleh release-all.yml melalui workflow_call dengan source_sha terkunci.
 
 on:
+  workflow_call:
+    inputs:
+      source_ref:
+        description: 'Branch, tag, atau commit SHA pada JBHPocong/chat-ocong'
+        required: false
+        type: string
+        default: 'main'
+      source_sha:
+        description: 'Commit SHA imutabel pada JBHPocong/chat-ocong (mengunci seluruh platform)'
+        required: false
+        type: string
+        default: ''
+      enable_onnx_feature:
+        description: 'Build Rust crates dengan --features onnx (dynamic ONNX Runtime loader)'
+        required: false
+        type: boolean
+        default: true
+      ort_version:
+        description: 'Versi ONNX Runtime yang dipatok untuk Linux x64, Windows x64, dan Android'
+        required: false
+        type: string
+        default: '1.32.0'
+      artifact_retention_days:
+        description: 'Masa simpan GitHub Actions artifact (hari)'
+        required: false
+        type: number
+        default: 14
+    outputs:
+      source_sha:
+        description: 'Commit SHA privat yang benar-benar dibangun'
+        value: ${{ jobs.prepare-source.outputs.source_sha }}
+      ort_version:
+        description: 'Versi ONNX Runtime yang dibundel'
+        value: ${{ jobs.prepare-source.outputs.ort_version }}
+      enable_onnx_feature:
+        description: 'Apakah fitur onnx aktif'
+        value: ${{ jobs.prepare-source.outputs.enable_onnx_feature }}
   workflow_dispatch:
     inputs:
       source_ref:
@@ -30,6 +60,11 @@ on:
         required: false
         type: string
         default: '1.32.0'
+      artifact_retention_days:
+        description: 'Masa simpan GitHub Actions artifact (hari)'
+        required: false
+        type: number
+        default: 14
   repository_dispatch:
     types:
       - build-rust-native
@@ -38,7 +73,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: build-rust-native-${{ github.event.client_payload.source_ref || github.event.inputs.source_ref || github.ref }}
+  group: build-rust-native-${{ inputs.source_sha || github.event.client_payload.source_sha || github.event.client_payload.source_ref || inputs.source_ref || github.event.inputs.source_ref || github.ref }}
   cancel-in-progress: false
 
 env:
@@ -48,6 +83,7 @@ env:
   RELEASE_REPO: JBHPocong/chat-ocongai
   EXPECTED_RELEASE_SHA1_DEFAULT: 21:5B:D3:AE:F2:EE:AD:CE:F8:95:1C:EF:2D:11:21:B6:0E:54:F8:93
   CARGO_TERM_COLOR: always
+  # Repo tidak memiliki rust-toolchain.toml; tetap pertahankan nilai RUST_VERSION sebelumnya.
   RUST_VERSION: stable
   SUPERTONIC3_REPO: Supertone/supertonic-3
 
@@ -61,6 +97,7 @@ jobs:
       source_sha: ${{ steps.source_meta.outputs.source_sha }}
       enable_onnx_feature: ${{ steps.inputs.outputs.enable_onnx_feature }}
       ort_version: ${{ steps.inputs.outputs.ort_version }}
+      retention_days: ${{ steps.inputs.outputs.retention_days }}
     steps:
       - name: Verify PRIVATE_REPO_TOKEN Secret Availability
         env:
@@ -76,20 +113,29 @@ jobs:
         id: inputs
         env:
           EVENT_NAME: ${{ github.event_name }}
+          CALL_SOURCE_REF: ${{ inputs.source_ref }}
+          CALL_SOURCE_SHA: ${{ inputs.source_sha }}
+          CALL_ENABLE_ONNX: ${{ inputs.enable_onnx_feature }}
+          CALL_ORT_VERSION: ${{ inputs.ort_version }}
+          CALL_RETENTION: ${{ inputs.artifact_retention_days }}
           WD_SOURCE_REF: ${{ github.event.inputs.source_ref }}
           WD_ENABLE_ONNX: ${{ github.event.inputs.enable_onnx_feature }}
           WD_ORT_VERSION: ${{ github.event.inputs.ort_version }}
+          WD_RETENTION: ${{ github.event.inputs.artifact_retention_days }}
           RD_SOURCE_REF: ${{ github.event.client_payload.source_ref }}
           RD_SOURCE_SHA: ${{ github.event.client_payload.source_sha }}
           RD_ENABLE_ONNX: ${{ github.event.client_payload.enable_onnx_feature }}
           RD_ORT_VERSION: ${{ github.event.client_payload.ort_version }}
+          RD_RETENTION: ${{ github.event.client_payload.artifact_retention_days }}
         run: |
           node - <<'NODE'
           const fs = require('node:fs');
           const eventName = process.env.EVENT_NAME || '';
           const isDispatchPayload = eventName === 'repository_dispatch';
 
-          const pick = (wdKey, rdKey, fallback = '') => {
+          const pick = (callKey, wdKey, rdKey, fallback = '') => {
+            const callVal = process.env[callKey];
+            if (callVal !== undefined && callVal !== null && callVal !== '') return String(callVal);
             const raw = isDispatchPayload ? process.env[rdKey] : process.env[wdKey];
             if (raw === undefined || raw === null || raw === '') return fallback;
             return String(raw);
@@ -103,8 +149,8 @@ jobs:
             return fallback;
           };
 
-          const sourceRefRaw = pick('WD_SOURCE_REF', 'RD_SOURCE_REF', 'main').trim() || 'main';
-          const sourceShaRaw = isDispatchPayload ? String(process.env.RD_SOURCE_SHA || '').trim() : '';
+          const sourceRefRaw = pick('CALL_SOURCE_REF', 'WD_SOURCE_REF', 'RD_SOURCE_REF', 'main').trim() || 'main';
+          const sourceShaRaw = String(process.env.CALL_SOURCE_SHA || (isDispatchPayload ? process.env.RD_SOURCE_SHA : '') || '').trim();
           const checkoutRef = sourceShaRaw || sourceRefRaw;
 
           if (checkoutRef.startsWith('-') || /[\s\0]/.test(checkoutRef)) {
@@ -114,17 +160,21 @@ jobs:
             throw new Error(`Format source_sha tidak valid: '${sourceShaRaw}'`);
           }
 
-          const enableOnnx = toBool(pick('WD_ENABLE_ONNX', 'RD_ENABLE_ONNX', 'true'), true);
-          const ortVersion = pick('WD_ORT_VERSION', 'RD_ORT_VERSION', '1.32.0').trim() || '1.32.0';
+          const enableOnnx = toBool(pick('CALL_ENABLE_ONNX', 'WD_ENABLE_ONNX', 'RD_ENABLE_ONNX', 'true'), true);
+          const ortVersion = pick('CALL_ORT_VERSION', 'WD_ORT_VERSION', 'RD_ORT_VERSION', '1.32.0').trim() || '1.32.0';
           if (!/^\d+\.\d+\.\d+$/.test(ortVersion)) {
             throw new Error(`Format ort_version tidak valid: '${ortVersion}' (contoh valid: 1.32.0)`);
           }
+
+          const retentionRaw = Number.parseInt(pick('CALL_RETENTION', 'WD_RETENTION', 'RD_RETENTION', '14'), 10);
+          const retentionDays = Number.isFinite(retentionRaw) ? Math.min(90, Math.max(1, retentionRaw)) : 14;
 
           const out = process.env.GITHUB_OUTPUT;
           fs.appendFileSync(out, `checkout_ref=${checkoutRef}\n`, 'utf8');
           fs.appendFileSync(out, `source_ref=${sourceRefRaw}\n`, 'utf8');
           fs.appendFileSync(out, `enable_onnx_feature=${enableOnnx ? 'true' : 'false'}\n`, 'utf8');
           fs.appendFileSync(out, `ort_version=${ortVersion}\n`, 'utf8');
+          fs.appendFileSync(out, `retention_days=${retentionDays}\n`, 'utf8');
           NODE
 
       - name: Checkout Private Source Repository
@@ -142,6 +192,7 @@ jobs:
           SOURCE_REF: ${{ steps.inputs.outputs.source_ref }}
           ENABLE_ONNX: ${{ steps.inputs.outputs.enable_onnx_feature }}
           ORT_VERSION: ${{ steps.inputs.outputs.ort_version }}
+          RETENTION_DAYS: ${{ steps.inputs.outputs.retention_days }}
         run: |
           if [ ! -f "rust/Cargo.toml" ]; then
             echo "::error::rust/Cargo.toml tidak ditemukan pada ${SOURCE_REPO} (ref=${SOURCE_REF}). Pastikan source repository benar."
@@ -158,6 +209,7 @@ jobs:
             echo "- Public Artifact Repo: \`${RELEASE_REPO}\`"
             echo "- ONNX Feature Enabled: \`${ENABLE_ONNX}\`"
             echo "- ONNX Runtime Version: \`${ORT_VERSION}\`"
+            echo "- Artifact Retention: \`${RETENTION_DAYS} days\`"
             echo "- Offline TTS Engine: \`${SUPERTONIC3_REPO}\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -199,7 +251,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             rust/target
-          key: linux-test-cargo-${{ hashFiles('rust/Cargo.toml', 'rust/crates/*/Cargo.toml') }}
+          key: linux-test-cargo-${{ hashFiles('rust/Cargo.toml', 'rust/Cargo.lock', 'rust/crates/*/Cargo.toml') }}
           restore-keys: |
             linux-test-cargo-
 
@@ -254,7 +306,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             rust/target
-          key: linux-x64-cargo-${{ hashFiles('rust/Cargo.toml', 'rust/crates/*/Cargo.toml') }}
+          key: linux-x64-cargo-${{ hashFiles('rust/Cargo.toml', 'rust/Cargo.lock', 'rust/crates/*/Cargo.toml') }}
           restore-keys: |
             linux-x64-cargo-
 
@@ -280,16 +332,19 @@ jobs:
           mkdir -p dist-release/lib
           cp rust/target/x86_64-unknown-linux-gnu/release/ocong-supertonic-cli dist-release/
           cp rust/target/x86_64-unknown-linux-gnu/release/libocong_platform.so dist-release/
-          chmod +x dist-release/ocong-supertonic-cli
+          chmod 755 dist-release/ocong-supertonic-cli
 
           if [ "${ENABLE_ONNX}" = "true" ]; then
             curl -sSL -f -o /tmp/ort.tgz "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VER}/onnxruntime-linux-x64-${ORT_VER}.tgz"
             tar -xzf /tmp/ort.tgz -C /tmp
-            cp -a "/tmp/onnxruntime-linux-x64-${ORT_VER}/lib/libonnxruntime.so"* dist-release/lib/
+            # Dereference symlink so libonnxruntime.so is always a real regular file across AppImage/DEB/RPM.
+            cp -L "/tmp/onnxruntime-linux-x64-${ORT_VER}/lib/libonnxruntime.so" dist-release/lib/libonnxruntime.so
             rm -rf /tmp/ort.tgz "/tmp/onnxruntime-linux-x64-${ORT_VER}"
-            test -s dist-release/lib/libonnxruntime.so
+            test -f dist-release/lib/libonnxruntime.so && test -s dist-release/lib/libonnxruntime.so
           fi
 
+          file dist-release/ocong-supertonic-cli dist-release/libocong_platform.so dist-release/lib/libonnxruntime.so 2>/dev/null || true
+          ldd dist-release/ocong-supertonic-cli dist-release/libocong_platform.so
           dist-release/ocong-supertonic-cli --version
           dist-release/ocong-supertonic-cli --core-status
 
@@ -316,7 +371,7 @@ jobs:
           name: ocong-rust-linux-x64
           path: dist-release/
           if-no-files-found: error
-          retention-days: 3
+          retention-days: ${{ fromJSON(needs.prepare-source.outputs.retention_days) }}
 
   build-windows-x64:
     name: Build Windows x64 (ocong-supertonic-cli.exe + ocong_platform.dll + onnxruntime.dll)
@@ -362,7 +417,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             rust/target
-          key: windows-x64-cargo-${{ hashFiles('rust/Cargo.toml', 'rust/crates/*/Cargo.toml') }}
+          key: windows-x64-cargo-${{ hashFiles('rust/Cargo.toml', 'rust/Cargo.lock', 'rust/crates/*/Cargo.toml') }}
           restore-keys: |
             windows-x64-cargo-
 
@@ -439,7 +494,7 @@ jobs:
           name: ocong-rust-windows-x64
           path: dist-release/
           if-no-files-found: error
-          retention-days: 3
+          retention-days: ${{ fromJSON(needs.prepare-source.outputs.retention_days) }}
 
   build-android-ndk:
     name: Build Android NDK JNI (arm64-v8a + armeabi-v7a)
@@ -487,7 +542,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             rust/target
-          key: android-ndk-cargo-${{ hashFiles('rust/Cargo.toml', 'rust/crates/*/Cargo.toml') }}
+          key: android-ndk-cargo-${{ hashFiles('rust/Cargo.toml', 'rust/Cargo.lock', 'rust/crates/*/Cargo.toml') }}
           restore-keys: |
             android-ndk-cargo-
 
@@ -522,7 +577,7 @@ jobs:
             curl -sSL -f -o "$AAR_PATH" \
               "https://repo1.maven.org/maven2/com/microsoft/onnxruntime/onnxruntime-android/${ORT_VER}/onnxruntime-android-${ORT_VER}.aar"
             python3 - <<PY
-          import zipfile, os
+          import zipfile
           aar = "${AAR_PATH}"
           with zipfile.ZipFile(aar, "r") as z:
               for abi in ("arm64-v8a", "armeabi-v7a"):
@@ -538,6 +593,7 @@ jobs:
 
           test -s dist-release/jniLibs/arm64-v8a/libocong_platform.so
           test -s dist-release/jniLibs/armeabi-v7a/libocong_platform.so
+          file dist-release/jniLibs/arm64-v8a/*.so dist-release/jniLibs/armeabi-v7a/*.so
 
           python3 - <<'PY' > dist-release/build-metadata.json
           import json, os
@@ -563,4 +619,4 @@ jobs:
           name: ocong-rust-android-jnilibs
           path: dist-release/
           if-no-files-found: error
-          retention-days: 3
+          retention-days: ${{ fromJSON(needs.prepare-source.outputs.retention_days) }}
