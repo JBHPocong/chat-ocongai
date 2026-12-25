@@ -310,6 +310,9 @@ jobs:
       enable_onnx_feature: true
       ort_version: '1.32.0'
       artifact_retention_days: 14
+      build_linux: ${{ needs.prepare-version.outputs.build_desktop_linux == 'true' }}
+      build_windows: ${{ needs.prepare-version.outputs.build_desktop_windows == 'true' }}
+      build_android: ${{ needs.prepare-version.outputs.build_android == 'true' }}
     secrets: inherit
 
   build-desktop-linux:
@@ -402,7 +405,9 @@ jobs:
           grep -Eq 'ELF 64-bit.*x86-64' /tmp/linux-native-file.txt
           ldd build-resources/rust/ocong-supertonic-cli build-resources/rust/libocong_platform.so
           build-resources/rust/ocong-supertonic-cli --version
-          build-resources/rust/ocong-supertonic-cli --core-status
+          CORE_STATUS_JSON="$(build-resources/rust/ocong-supertonic-cli --core-status)"
+          printf '%s\n' "$CORE_STATUS_JSON"
+          python3 -c 'import json, sys; d=json.loads(sys.argv[1]); assert d.get("onnxFeatureEnabled") is True, f"onnxFeatureEnabled must be true: {d}"' "$CORE_STATUS_JSON"
           ls -lhR build-resources/rust
 
       - name: Generate Icons, Verify Monaco Bundle & Stage Resources
@@ -540,8 +545,13 @@ jobs:
 
       - name: Prepare Flat Linux Release Staging Directory
         if: always()
+        env:
+          BUILD_VER: ${{ needs.prepare-version.outputs.desktop_version }}
+          RELEASE_TAG: ${{ needs.prepare-version.outputs.release_tag }}
+          SOURCE_SHA: ${{ needs.prepare-version.outputs.source_sha }}
+          ORT_VER: ${{ needs.build-rust-native.outputs.ort_version || env.ORT_VERSION_DEFAULT }}
         run: |
-          mkdir -p dist-release/status
+          mkdir -p dist-release/status dist-release/metadata
           if [ -f /tmp/latest-linux.appimage.yml ]; then
             cp /tmp/latest-linux.appimage.yml dist-release/latest-linux.yml
           elif [ -f dist/latest-linux.yml ]; then
@@ -557,13 +567,34 @@ jobs:
             "linux-rpm": "${{ steps.pkg_rpm.outcome }}"
           }
           EOF
-          ls -la dist-release/
+          python3 - <<'PY' > dist-release/metadata/build-metadata.json
+          import datetime, json, os
+          print(json.dumps({
+              "appName": "Chat OcongAI",
+              "packageId": "com.chatocong.desktop",
+              "version": os.environ["BUILD_VER"],
+              "releaseTag": os.environ["RELEASE_TAG"],
+              "sourceRepo": os.environ["SOURCE_REPO"],
+              "sourceSha": os.environ["SOURCE_SHA"],
+              "platform": "linux",
+              "arch": "x64",
+              "targets": ["AppImage", "deb", "rpm"],
+              "rustCore": "ocong-supertonic-cli + libocong_platform.so",
+              "ptyBackend": "rust-unix-pty",
+              "supertonicRepo": os.environ["SUPERTONIC3_REPO"],
+              "onnxRuntimeEnabled": True,
+              "ortVersion": os.environ["ORT_VER"],
+              "builtAt": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+          }, indent=2))
+          PY
+          (cd dist-release && find . -maxdepth 1 -type f | sort | sed 's|^\./||' | xargs -r sha256sum > metadata/SHA256SUMS.txt)
+          ls -la dist-release/ dist-release/metadata/
 
       - name: Upload Linux Release Staging Artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: release-linux-desktop
+          name: chat-ocongai-linux-x64
           path: desktop/dist-release/
           if-no-files-found: warn
           retention-days: 14
@@ -723,8 +754,13 @@ jobs:
 
           & "build-resources\rust\ocong-supertonic-cli.exe" --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & "build-resources\rust\ocong-supertonic-cli.exe" --core-status
+          $coreStatusRaw = & "build-resources\rust\ocong-supertonic-cli.exe" --core-status
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $coreStatusRaw
+          $coreStatusObj = $coreStatusRaw | ConvertFrom-Json
+          if (-not $coreStatusObj.onnxFeatureEnabled) {
+            throw "ocong-supertonic-cli.exe --core-status melaporkan onnxFeatureEnabled=false"
+          }
           Write-Host "WINDOWS_NATIVE_METADATA_OK $($meta | ConvertTo-Json -Compress)"
           Get-ChildItem -Path "build-resources\rust" | Select-Object Name, Length
 
@@ -845,8 +881,14 @@ jobs:
       - name: Prepare Flat Windows Release Staging Directory
         if: always()
         shell: pwsh
+        env:
+          BUILD_VER: ${{ needs.prepare-version.outputs.desktop_version }}
+          RELEASE_TAG: ${{ needs.prepare-version.outputs.release_tag }}
+          SOURCE_SHA: ${{ needs.prepare-version.outputs.source_sha }}
+          ORT_VER: ${{ needs.build-rust-native.outputs.ort_version || env.ORT_VERSION_DEFAULT }}
         run: |
           New-Item -ItemType Directory -Force -Path "dist-release\status" | Out-Null
+          New-Item -ItemType Directory -Force -Path "dist-release\metadata" | Out-Null
           Copy-Item "dist\*.exe" "dist-release\" -ErrorAction SilentlyContinue
           Copy-Item "dist\*.blockmap" "dist-release\" -ErrorAction SilentlyContinue
           Copy-Item "dist\latest*.yml" "dist-release\" -ErrorAction SilentlyContinue
@@ -856,13 +898,36 @@ jobs:
             "win-msi"  = "${{ steps.pkg_msi.outcome }}"
           } | ConvertTo-Json
           Set-Content -Path "dist-release\status\build-status-windows.json" -Value $statusObj -Encoding UTF8
+          $buildMeta = [ordered]@{
+            appName = "Chat OcongAI"
+            packageId = "com.chatocong.desktop"
+            version = $env:BUILD_VER
+            releaseTag = $env:RELEASE_TAG
+            sourceRepo = $env:SOURCE_REPO
+            sourceSha = $env:SOURCE_SHA
+            platform = "windows"
+            arch = "x64"
+            targets = @("nsis", "msi")
+            rustCore = "ocong-supertonic-cli.exe + ocong_platform.dll"
+            ptyBackend = "node-pty+rust-windows-pipe-fallback"
+            supertonicRepo = $env:SUPERTONIC3_REPO
+            onnxRuntimeEnabled = $true
+            ortVersion = $env:ORT_VER
+            builtAt = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+          } | ConvertTo-Json -Depth 4
+          Set-Content -Path "dist-release\metadata\build-metadata.json" -Value $buildMeta -Encoding UTF8
+          $sumLines = Get-ChildItem -Path "dist-release" -File | Sort-Object Name | ForEach-Object {
+            $h = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$h  $($_.Name)"
+          }
+          Set-Content -Path "dist-release\metadata\SHA256SUMS.txt" -Value ($sumLines -join "`n") -Encoding UTF8
           Get-ChildItem -Path "dist-release" -Recurse | Select-Object FullName, Length
 
       - name: Upload Windows Release Staging Artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: release-windows-desktop
+          name: chat-ocongai-windows-x64
           path: desktop/dist-release/
           if-no-files-found: warn
           retention-days: 14
@@ -1098,7 +1163,7 @@ jobs:
           done
           echo "APK_NATIVE_LIBS_VERIFIED=arm64-v8a,armeabi-v7a (libocong_platform.so + libonnxruntime.so)"
 
-          mkdir -p dist-release/status
+          mkdir -p dist-release/status dist-release/metadata
           APK_FILENAME="chat-ocong-v${APK_NAME}.apk"
           cp "$RELEASE_APK" "dist-release/${APK_FILENAME}"
           APK_SHA256="$(sha256sum "dist-release/${APK_FILENAME}" | awk '{print tolower($1)}')"
@@ -1108,6 +1173,9 @@ jobs:
           printf '%s  %s\n' "$APK_SHA256" "$APK_FILENAME" > "dist-release/${APK_FILENAME}.sha256"
 
           export APK_CODE APK_NAME DOWNLOAD_URL APK_SIZE APK_SHA256 RELEASE_DATE APK_PKG ACTUAL_SHA256_HEX INPUT_RELEASE_NOTES INPUT_UPDATE_REQUIRED INPUT_MIN_SUPPORTED_CODE
+          export TARGET_RELEASE_TAG
+          export SOURCE_SHA="${{ needs.prepare-version.outputs.source_sha }}"
+          export ORT_VER="${{ needs.build-rust-native.outputs.ort_version || env.ORT_VERSION_DEFAULT }}"
           python3 - <<'PY' > dist-release/update-metadata.json
           import json, os
           min_raw = (os.environ.get("INPUT_MIN_SUPPORTED_CODE") or "1").strip()
@@ -1129,6 +1197,27 @@ jobs:
           print(json.dumps(payload, indent=2, ensure_ascii=False))
           PY
 
+          python3 - <<'PY' > dist-release/metadata/build-metadata.json
+          import json, os
+          print(json.dumps({
+              "appName": "Chat OcongAI",
+              "packageId": os.environ["APK_PKG"],
+              "version": os.environ["APK_NAME"],
+              "versionCode": int(os.environ["APK_CODE"]),
+              "releaseTag": os.environ["TARGET_RELEASE_TAG"],
+              "sourceRepo": os.environ["SOURCE_REPO"],
+              "sourceSha": os.environ["SOURCE_SHA"],
+              "platform": "android",
+              "abis": ["arm64-v8a", "armeabi-v7a"],
+              "rustCore": "libocong_platform.so (JNI)",
+              "supertonicRepo": os.environ["SUPERTONIC3_REPO"],
+              "onnxRuntimeEnabled": True,
+              "ortVersion": os.environ["ORT_VER"],
+              "builtAt": os.environ["RELEASE_DATE"],
+          }, indent=2))
+          PY
+          (cd dist-release && find . -maxdepth 1 -type f | sort | sed 's|^\./||' | xargs sha256sum > metadata/SHA256SUMS.txt)
+
           printf '{\n  "android-apk": "success"\n}\n' > dist-release/status/build-status-android.json
 
       - name: Cleanup Temporary Release Keystore
@@ -1141,7 +1230,7 @@ jobs:
       - name: Upload Android Release Staging Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: release-android-apk
+          name: chat-ocongai-android-apk
           path: apk/dist-release/
           if-no-files-found: error
           retention-days: 14
@@ -1158,6 +1247,9 @@ jobs:
       - name: Check Required Platform Jobs (Abort Before Publishing)
         env:
           SOURCE_IS_TAG: ${{ needs.prepare-version.outputs.source_is_tag }}
+          BUILD_WIN: ${{ needs.prepare-version.outputs.build_desktop_windows }}
+          BUILD_LINUX: ${{ needs.prepare-version.outputs.build_desktop_linux }}
+          BUILD_ANDROID: ${{ needs.prepare-version.outputs.build_android }}
           RUST_RES: ${{ needs.build-rust-native.result }}
           LINUX_RES: ${{ needs.build-desktop-linux.result }}
           WIN_RES: ${{ needs.build-desktop-windows.result }}
@@ -1175,20 +1267,22 @@ jobs:
               fi
             done
           else
-            if [ "$RUST_RES" != "success" ] && [ "$RUST_RES" != "skipped" ]; then
-              echo "::error::Job build-rust-native berakhir dengan status: ${RUST_RES}"
+            if [ "${BUILD_LINUX}" = "true" ] || [ "${BUILD_WIN}" = "true" ] || [ "${BUILD_ANDROID}" = "true" ]; then
+              if [ "$RUST_RES" != "success" ]; then
+                echo "::error::Job build-rust-native wajib success (aktual: ${RUST_RES})."
+                FAILED=1
+              fi
+            fi
+            if [ "${BUILD_LINUX}" = "true" ] && [ "$LINUX_RES" != "success" ]; then
+              echo "::error::Job build-desktop-linux diaktifkan tetapi berakhir dengan status: ${LINUX_RES}"
               FAILED=1
             fi
-            if [ "$LINUX_RES" != "success" ] && [ "$LINUX_RES" != "skipped" ]; then
-              echo "::error::Job build-desktop-linux berakhir dengan status: ${LINUX_RES}"
+            if [ "${BUILD_WIN}" = "true" ] && [ "$WIN_RES" != "success" ]; then
+              echo "::error::Job build-desktop-windows diaktifkan tetapi berakhir dengan status: ${WIN_RES}"
               FAILED=1
             fi
-            if [ "$WIN_RES" != "success" ] && [ "$WIN_RES" != "skipped" ]; then
-              echo "::error::Job build-desktop-windows berakhir dengan status: ${WIN_RES}"
-              FAILED=1
-            fi
-            if [ "$ANDROID_RES" != "success" ] && [ "$ANDROID_RES" != "skipped" ]; then
-              echo "::error::Job build-android berakhir dengan status: ${ANDROID_RES}"
+            if [ "${BUILD_ANDROID}" = "true" ] && [ "$ANDROID_RES" != "success" ]; then
+              echo "::error::Job build-android diaktifkan tetapi berakhir dengan status: ${ANDROID_RES}"
               FAILED=1
             fi
           fi
@@ -1218,21 +1312,21 @@ jobs:
         if: needs.build-desktop-linux.result == 'success'
         uses: actions/download-artifact@v4
         with:
-          name: release-linux-desktop
+          name: chat-ocongai-linux-x64
           path: release-assets/
 
       - name: Download Windows Desktop Artifacts
         if: needs.build-desktop-windows.result == 'success'
         uses: actions/download-artifact@v4
         with:
-          name: release-windows-desktop
+          name: chat-ocongai-windows-x64
           path: release-assets/
 
       - name: Download Android Release APK Artifacts
         if: needs.build-android.result == 'success'
         uses: actions/download-artifact@v4
         with:
-          name: release-android-apk
+          name: chat-ocongai-android-apk
           path: release-assets/
 
       - name: Verify Security, Build SHA256SUMS.txt, release-manifest.json & Notes
@@ -1259,6 +1353,7 @@ jobs:
             mv release-assets/status/*.json release-statuses/ 2>/dev/null || true
             rm -rf release-assets/status
           fi
+          rm -rf release-assets/metadata
           ls -la release-assets/ release-statuses/
           node scripts/release/generate-release-manifest.mjs
           echo "=== SHA256SUMS.txt ==="
