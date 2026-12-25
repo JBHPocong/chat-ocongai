@@ -69,6 +69,8 @@ env:
   RELEASE_REPO_NAME: chat-ocongai
   RELEASE_REPO: JBHPocong/chat-ocongai
   EXPECTED_RELEASE_SHA1_DEFAULT: 21:5B:D3:AE:F2:EE:AD:CE:F8:95:1C:EF:2D:11:21:B6:0E:54:F8:93
+  SUPERTONIC3_REPO: Supertone/supertonic-3
+  ORT_VERSION_DEFAULT: '1.32.0'
 
 jobs:
   prepare-version:
@@ -297,9 +299,22 @@ jobs:
             echo "${DELIM}"
           } >> "$GITHUB_OUTPUT"
 
+  build-rust-native:
+    name: Build Rust Core & Supertonic 3 Native (ONNX Runtime)
+    needs: prepare-version
+    if: needs.prepare-version.outputs.build_desktop_linux == 'true' || needs.prepare-version.outputs.build_desktop_windows == 'true' || needs.prepare-version.outputs.build_android == 'true'
+    uses: ./.github/workflows/build-rust-native.yml
+    with:
+      source_ref: ${{ needs.prepare-version.outputs.source_ref }}
+      source_sha: ${{ needs.prepare-version.outputs.source_sha }}
+      enable_onnx_feature: true
+      ort_version: '1.32.0'
+      artifact_retention_days: 14
+    secrets: inherit
+
   build-desktop-linux:
     name: Build Linux Desktop (AppImage / DEB / RPM)
-    needs: prepare-version
+    needs: [prepare-version, build-rust-native]
     if: needs.prepare-version.outputs.build_desktop_linux == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -346,7 +361,53 @@ jobs:
       - name: Verify node-pty ABI in Electron Runtime
         run: ELECTRON_RUN_AS_NODE=1 ./node_modules/.bin/electron -e "const pty = require('node-pty'); if (typeof pty.spawn !== 'function') throw new Error('node-pty.spawn missing'); console.log('LINUX_ELECTRON_NODE_PTY_OK abi=' + process.versions.modules);"
 
+      - name: Download Rust Core + ONNX Runtime (Linux x64)
+        uses: actions/download-artifact@v4
+        with:
+          name: ocong-rust-linux-x64
+          path: ${{ runner.temp }}/ocong-rust-linux-x64
+
+      - name: Verify & Stage Linux Native Bundle into build-resources/rust
+        env:
+          EXPECTED_SOURCE_SHA: ${{ needs.prepare-version.outputs.source_sha }}
+          RUST_STAGE_DIR: ${{ runner.temp }}/ocong-rust-linux-x64
+        run: |
+          test -f "${RUST_STAGE_DIR}/build-metadata.json"
+          test -f "${RUST_STAGE_DIR}/SHA256SUMS.txt"
+          (cd "${RUST_STAGE_DIR}" && sha256sum -c SHA256SUMS.txt)
+          python3 - <<'PY'
+          import json, os, sys
+          meta_path = os.path.join(os.environ["RUST_STAGE_DIR"], "build-metadata.json")
+          with open(meta_path, "r", encoding="utf-8-sig") as f:
+              meta = json.load(f)
+          if meta.get("sourceSha") != os.environ["EXPECTED_SOURCE_SHA"]:
+              sys.exit(f"Linux native sourceSha mismatch: expected={os.environ['EXPECTED_SOURCE_SHA']} actual={meta.get('sourceSha')}")
+          if meta.get("platform") != "linux-x64":
+              sys.exit(f"Unexpected native platform: {meta.get('platform')}")
+          if not meta.get("onnxFeatureEnabled"):
+              sys.exit("Linux native bundle harus dibangun dengan enable_onnx_feature=true")
+          if meta.get("supertonicRepo") != os.environ["SUPERTONIC3_REPO"]:
+              sys.exit(f"Unexpected supertonicRepo: {meta.get('supertonicRepo')}")
+          print("LINUX_NATIVE_METADATA_OK", json.dumps(meta))
+          PY
+
+          rm -rf build-resources/rust
+          mkdir -p build-resources/rust/lib
+          cp "${RUST_STAGE_DIR}/ocong-supertonic-cli" build-resources/rust/ocong-supertonic-cli
+          cp "${RUST_STAGE_DIR}/libocong_platform.so" build-resources/rust/libocong_platform.so
+          cp -L "${RUST_STAGE_DIR}/lib/libonnxruntime.so" build-resources/rust/lib/libonnxruntime.so
+          chmod 755 build-resources/rust/ocong-supertonic-cli
+          test -f build-resources/rust/lib/libonnxruntime.so && test ! -L build-resources/rust/lib/libonnxruntime.so
+          file build-resources/rust/ocong-supertonic-cli build-resources/rust/libocong_platform.so build-resources/rust/lib/libonnxruntime.so | tee /tmp/linux-native-file.txt
+          grep -Eq 'ELF 64-bit.*x86-64' /tmp/linux-native-file.txt
+          ldd build-resources/rust/ocong-supertonic-cli build-resources/rust/libocong_platform.so
+          build-resources/rust/ocong-supertonic-cli --version
+          build-resources/rust/ocong-supertonic-cli --core-status
+          ls -lhR build-resources/rust
+
       - name: Generate Icons, Verify Monaco Bundle & Stage Resources
+        env:
+          REQUIRE_RUST_NATIVE: '1'
         run: |
           npm run generate:icons
           npm run verify:monaco
@@ -362,6 +423,7 @@ jobs:
           DEBUG: electron-builder
           TMPDIR: /tmp
           BUILD_VER: ${{ needs.prepare-version.outputs.desktop_version }}
+          REQUIRE_RUST_NATIVE: '1'
         run: |
           npx electron-builder --linux AppImage --x64 --publish never \
             --config.npmRebuild=false \
@@ -383,6 +445,14 @@ jobs:
           done
           test ! -e dist/linux-unpacked/resources/frontend/code-oss/out/vs/workbench/workbench.web.main.internal.js
           test -f dist/linux-unpacked/resources/app.asar.unpacked/node_modules/node-pty/build/Release/pty.node
+          for rust_rel in \
+            "ocong-supertonic-cli" \
+            "libocong_platform.so" \
+            "lib/libonnxruntime.so"; do
+            test -s "dist/linux-unpacked/resources/rust/$rust_rel" || { echo "::error::Missing or empty Rust/ONNX asset in AppImage unpacked output: resources/rust/$rust_rel"; exit 1; }
+          done
+          test -x dist/linux-unpacked/resources/rust/ocong-supertonic-cli
+          test ! -L dist/linux-unpacked/resources/rust/lib/libonnxruntime.so
           if [ -f dist/latest-linux.yml ]; then
             cp dist/latest-linux.yml /tmp/latest-linux.appimage.yml
           fi
@@ -394,6 +464,7 @@ jobs:
           DEBUG: electron-builder
           TMPDIR: /tmp
           BUILD_VER: ${{ needs.prepare-version.outputs.desktop_version }}
+          REQUIRE_RUST_NATIVE: '1'
         run: |
           npx electron-builder --linux deb --x64 --publish never \
             --config.npmRebuild=false \
@@ -409,6 +480,9 @@ jobs:
             "opt/ChatOcongDesktop/resources/app-update.yml" \
             "opt/ChatOcongDesktop/resources/package-type" \
             "opt/ChatOcongDesktop/resources/app.asar.unpacked/node_modules/node-pty/build/Release/pty.node" \
+            "opt/ChatOcongDesktop/resources/rust/ocong-supertonic-cli" \
+            "opt/ChatOcongDesktop/resources/rust/libocong_platform.so" \
+            "opt/ChatOcongDesktop/resources/rust/lib/libonnxruntime.so" \
             "opt/ChatOcongDesktop/resources/frontend/index.html" \
             "opt/ChatOcongDesktop/resources/frontend/assets/vendor/monaco/monaco-editor.bundle.js" \
             "opt/ChatOcongDesktop/resources/frontend/assets/vendor/monaco/monaco-editor.bundle.css" \
@@ -430,6 +504,7 @@ jobs:
           DEBUG: electron-builder
           TMPDIR: /tmp
           BUILD_VER: ${{ needs.prepare-version.outputs.desktop_version }}
+          REQUIRE_RUST_NATIVE: '1'
         run: |
           chmod +x scripts/rpmbuild-shim/rpmbuild
           PATH="$PWD/scripts/rpmbuild-shim:$PATH" npx electron-builder --linux rpm --x64 --publish never \
@@ -446,6 +521,9 @@ jobs:
             "opt/ChatOcongDesktop/resources/app-update.yml" \
             "opt/ChatOcongDesktop/resources/package-type" \
             "opt/ChatOcongDesktop/resources/app.asar.unpacked/node_modules/node-pty/build/Release/pty.node" \
+            "opt/ChatOcongDesktop/resources/rust/ocong-supertonic-cli" \
+            "opt/ChatOcongDesktop/resources/rust/libocong_platform.so" \
+            "opt/ChatOcongDesktop/resources/rust/lib/libonnxruntime.so" \
             "opt/ChatOcongDesktop/resources/frontend/index.html" \
             "opt/ChatOcongDesktop/resources/frontend/assets/vendor/monaco/monaco-editor.bundle.js" \
             "opt/ChatOcongDesktop/resources/frontend/assets/vendor/monaco/monaco-editor.bundle.css" \
@@ -488,7 +566,7 @@ jobs:
           name: release-linux-desktop
           path: desktop/dist-release/
           if-no-files-found: warn
-          retention-days: 3
+          retention-days: 14
 
       - name: Verify All Linux Targets Succeeded
         if: always()
@@ -504,7 +582,7 @@ jobs:
 
   build-desktop-windows:
     name: Build Windows Desktop (NSIS EXE + Isolated MSI)
-    needs: prepare-version
+    needs: [prepare-version, build-rust-native]
     if: needs.prepare-version.outputs.build_desktop_windows == 'true'
     runs-on: windows-2022
     timeout-minutes: 35
@@ -571,8 +649,89 @@ jobs:
           & ".\node_modules\.bin\electron.cmd" -e "const pty = require('node-pty'); if (typeof pty.spawn !== 'function') throw new Error('node-pty.spawn missing'); console.log('WIN_ELECTRON_NODE_PTY_OK abi=' + process.versions.modules);"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Download Rust Core + ONNX Runtime (Windows x64)
+        uses: actions/download-artifact@v4
+        with:
+          name: ocong-rust-windows-x64
+          path: ${{ runner.temp }}\ocong-rust-windows-x64
+
+      - name: Verify & Stage Windows Native Bundle into build-resources\rust
+        shell: pwsh
+        env:
+          EXPECTED_SOURCE_SHA: ${{ needs.prepare-version.outputs.source_sha }}
+          RUST_STAGE_DIR: ${{ runner.temp }}\ocong-rust-windows-x64
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = $env:RUST_STAGE_DIR
+          $metaPath = Join-Path $stage "build-metadata.json"
+          $sumsPath = Join-Path $stage "SHA256SUMS.txt"
+          if (-not (Test-Path $metaPath -PathType Leaf)) { throw "build-metadata.json hilang pada artifact Windows native" }
+          if (-not (Test-Path $sumsPath -PathType Leaf)) { throw "SHA256SUMS.txt hilang pada artifact Windows native" }
+
+          $meta = Get-Content -Path $metaPath -Raw | ConvertFrom-Json
+          if ($meta.sourceSha -ne $env:EXPECTED_SOURCE_SHA) {
+            throw "Windows native sourceSha mismatch: expected=$($env:EXPECTED_SOURCE_SHA) actual=$($meta.sourceSha)"
+          }
+          if ($meta.platform -ne "windows-x64") {
+            throw "Unexpected native platform: $($meta.platform)"
+          }
+          if (-not $meta.onnxFeatureEnabled) {
+            throw "Windows native bundle harus dibangun dengan enable_onnx_feature=true"
+          }
+          if ($meta.supertonicRepo -ne $env:SUPERTONIC3_REPO) {
+            throw "Unexpected supertonicRepo: $($meta.supertonicRepo)"
+          }
+
+          $rawSums = (Get-Content -Path $sumsPath -Raw).TrimStart([char]0xFEFF)
+          foreach ($line in ($rawSums -split "`r?`n")) {
+            $trimmed = $line.Trim()
+            if (-not $trimmed) { continue }
+            $parts = $trimmed -split '\s+', 2
+            if ($parts.Count -ne 2) { throw "Format baris SHA256SUMS tidak valid: $trimmed" }
+            $expectedHash = $parts[0].ToLowerInvariant()
+            $relName = $parts[1].Trim() -replace '^\./', ''
+            $targetFile = Join-Path $stage $relName
+            if (-not (Test-Path $targetFile -PathType Leaf)) { throw "File di SHA256SUMS tidak ditemukan: $relName" }
+            $actualHash = (Get-FileHash -Path $targetFile -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualHash -ne $expectedHash) {
+              throw "SHA-256 mismatch untuk $relName (expected=$expectedHash actual=$actualHash)"
+            }
+          }
+
+          if (Test-Path "build-resources\rust") { Remove-Item -Recurse -Force "build-resources\rust" }
+          New-Item -ItemType Directory -Force -Path "build-resources\rust" | Out-Null
+          foreach ($binName in @("ocong-supertonic-cli.exe", "ocong_platform.dll", "onnxruntime.dll")) {
+            $src = Join-Path $stage $binName
+            $dst = Join-Path "build-resources\rust" $binName
+            Copy-Item -Path $src -Destination $dst -Force
+            if (-not (Test-Path $dst -PathType Leaf) -or (Get-Item $dst).Length -eq 0) {
+              throw "Binary Windows native hilang atau kosong: $dst"
+            }
+            $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $dst).Path)
+            if ($bytes.Length -lt 64 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) {
+              throw "Header PE/MZ tidak valid pada $binName"
+            }
+            $peOffset = [System.BitConverter]::ToInt32($bytes, 60)
+            if ($peOffset -lt 0 -or ($peOffset + 6) -gt $bytes.Length) {
+              throw "Offset header PE tidak valid pada $binName"
+            }
+            $machine = [System.BitConverter]::ToUInt16($bytes, $peOffset + 4)
+            if ($machine -ne 0x8664) {
+              throw ("Arsitektur PE bukan x64 (0x8664) pada {0}: 0x{1:X4}" -f $binName, $machine)
+            }
+          }
+
+          & "build-resources\rust\ocong-supertonic-cli.exe" --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "build-resources\rust\ocong-supertonic-cli.exe" --core-status
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "WINDOWS_NATIVE_METADATA_OK $($meta | ConvertTo-Json -Compress)"
+          Get-ChildItem -Path "build-resources\rust" | Select-Object Name, Length
+
       - name: Generate Icons, Verify Monaco Bundle & Stage Resources
         shell: pwsh
+        env:
+          REQUIRE_RUST_NATIVE: '1'
         run: |
           $ErrorActionPreference = 'Stop'
           npm run generate:icons
@@ -597,6 +756,7 @@ jobs:
           CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
           CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
           BUILD_VER: ${{ needs.prepare-version.outputs.desktop_version }}
+          REQUIRE_RUST_NATIVE: '1'
         run: |
           $ErrorActionPreference = 'Stop'
           if (-not (Test-Path "build\icon.ico" -PathType Leaf) -or -not (Test-Path "build\icon.png" -PathType Leaf)) {
@@ -625,7 +785,10 @@ jobs:
             "dist\win-unpacked\resources\frontend\assets\vendor\monaco\workers\html.worker.js",
             "dist\win-unpacked\resources\frontend\assets\vendor\monaco\workers\ts.worker.js",
             "dist\win-unpacked\resources\app-update.yml",
-            "dist\win-unpacked\resources\app.asar.unpacked\node_modules\node-pty\build\Release\pty.node"
+            "dist\win-unpacked\resources\app.asar.unpacked\node_modules\node-pty\build\Release\pty.node",
+            "dist\win-unpacked\resources\rust\ocong-supertonic-cli.exe",
+            "dist\win-unpacked\resources\rust\ocong_platform.dll",
+            "dist\win-unpacked\resources\rust\onnxruntime.dll"
           )
           foreach ($p in $reqPaths) {
             if (-not (Test-Path $p -PathType Leaf) -or (Get-Item $p).Length -eq 0) {
@@ -647,6 +810,7 @@ jobs:
           CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
           CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
           BUILD_VER: ${{ needs.prepare-version.outputs.desktop_version }}
+          REQUIRE_RUST_NATIVE: '1'
         run: |
           $ErrorActionPreference = 'Stop'
           node scripts/ensure-wix-msi-compat.cjs
@@ -660,11 +824,14 @@ jobs:
             "dist\win-unpacked\resources\frontend\assets\vendor\monaco\workers\json.worker.js",
             "dist\win-unpacked\resources\frontend\assets\vendor\monaco\workers\css.worker.js",
             "dist\win-unpacked\resources\frontend\assets\vendor\monaco\workers\html.worker.js",
-            "dist\win-unpacked\resources\frontend\assets\vendor\monaco\workers\ts.worker.js"
+            "dist\win-unpacked\resources\frontend\assets\vendor\monaco\workers\ts.worker.js",
+            "dist\win-unpacked\resources\rust\ocong-supertonic-cli.exe",
+            "dist\win-unpacked\resources\rust\ocong_platform.dll",
+            "dist\win-unpacked\resources\rust\onnxruntime.dll"
           )
           foreach ($p in $monacoPaths) {
             if (-not (Test-Path $p -PathType Leaf) -or (Get-Item $p).Length -eq 0) {
-              throw "Aset Monaco untuk paket MSI (--prepackaged dist/win-unpacked) hilang atau kosong: $p"
+              throw "Aset wajib (Monaco / Rust / ONNX) untuk paket MSI (--prepackaged dist/win-unpacked) hilang atau kosong: $p"
             }
           }
           npx electron-builder --win msi --x64 --publish never `
@@ -698,7 +865,7 @@ jobs:
           name: release-windows-desktop
           path: desktop/dist-release/
           if-no-files-found: warn
-          retention-days: 3
+          retention-days: 14
 
       - name: Upload Windows Debug Log on MSI or NSIS Failure
         if: failure() || steps.pkg_nsis.outcome != 'success' || steps.pkg_msi.outcome != 'success'
@@ -709,7 +876,7 @@ jobs:
             desktop/dist/builder-debug.log
             desktop/dist/builder-debug.yml
           if-no-files-found: ignore
-          retention-days: 3
+          retention-days: 14
 
       - name: Verify Windows Primary NSIS Target (MSI Failure Isolated)
         if: always()
@@ -728,7 +895,7 @@ jobs:
 
   build-android:
     name: Build Signed Android APK (com.chatocong)
-    needs: prepare-version
+    needs: [prepare-version, build-rust-native]
     if: needs.prepare-version.outputs.build_android == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -827,6 +994,46 @@ jobs:
           echo "KEYSTORE_PATH=$RELEASE_KEYSTORE_FILE" >> "$GITHUB_ENV"
           echo "RELEASE_SIGNING_SHA1=$KEYSTORE_SHA1" >> "$GITHUB_ENV"
 
+      - name: Download Rust Core + ONNX Runtime (Android jniLibs)
+        uses: actions/download-artifact@v4
+        with:
+          name: ocong-rust-android-jnilibs
+          path: ${{ runner.temp }}/ocong-rust-android-jnilibs
+
+      - name: Verify & Stage Android Native jniLibs (arm64-v8a + armeabi-v7a)
+        env:
+          EXPECTED_SOURCE_SHA: ${{ needs.prepare-version.outputs.source_sha }}
+          RUST_STAGE_DIR: ${{ runner.temp }}/ocong-rust-android-jnilibs
+        run: |
+          test -f "${RUST_STAGE_DIR}/build-metadata.json"
+          test -f "${RUST_STAGE_DIR}/SHA256SUMS.txt"
+          (cd "${RUST_STAGE_DIR}" && sha256sum -c SHA256SUMS.txt)
+          python3 - <<'PY'
+          import json, os, sys
+          meta_path = os.path.join(os.environ["RUST_STAGE_DIR"], "build-metadata.json")
+          with open(meta_path, "r", encoding="utf-8-sig") as f:
+              meta = json.load(f)
+          if meta.get("sourceSha") != os.environ["EXPECTED_SOURCE_SHA"]:
+              sys.exit(f"Android native sourceSha mismatch: expected={os.environ['EXPECTED_SOURCE_SHA']} actual={meta.get('sourceSha')}")
+          if meta.get("platform") != "android-ndk":
+              sys.exit(f"Unexpected native platform: {meta.get('platform')}")
+          if not meta.get("onnxFeatureEnabled"):
+              sys.exit("Android native bundle harus dibangun dengan enable_onnx_feature=true")
+          if meta.get("supertonicRepo") != os.environ["SUPERTONIC3_REPO"]:
+              sys.exit(f"Unexpected supertonicRepo: {meta.get('supertonicRepo')}")
+          print("ANDROID_NATIVE_METADATA_OK", json.dumps(meta))
+          PY
+
+          mkdir -p app/src/main/jniLibs/arm64-v8a app/src/main/jniLibs/armeabi-v7a
+          for abi in arm64-v8a armeabi-v7a; do
+            for lib in libocong_platform.so libonnxruntime.so; do
+              cp "${RUST_STAGE_DIR}/jniLibs/${abi}/${lib}" "app/src/main/jniLibs/${abi}/${lib}"
+              test -s "app/src/main/jniLibs/${abi}/${lib}" || { echo "::error::Library Android hilang atau kosong: app/src/main/jniLibs/${abi}/${lib}"; exit 1; }
+            done
+          done
+          file app/src/main/jniLibs/arm64-v8a/*.so app/src/main/jniLibs/armeabi-v7a/*.so
+          ls -lhR app/src/main/jniLibs
+
       - name: Build Signed Release APK
         env:
           STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -881,6 +1088,16 @@ jobs:
             exit 1
           fi
 
+          APK_ZIP_LIST="$(unzip -l "$RELEASE_APK")"
+          for entry in \
+            "lib/arm64-v8a/libocong_platform.so" \
+            "lib/arm64-v8a/libonnxruntime.so" \
+            "lib/armeabi-v7a/libocong_platform.so" \
+            "lib/armeabi-v7a/libonnxruntime.so"; do
+            printf '%s\n' "$APK_ZIP_LIST" | grep -Eq "[[:space:]]+${entry}$" || { echo "::error::Library native wajib tidak ditemukan di dalam Release APK: $entry"; exit 1; }
+          done
+          echo "APK_NATIVE_LIBS_VERIFIED=arm64-v8a,armeabi-v7a (libocong_platform.so + libonnxruntime.so)"
+
           mkdir -p dist-release/status
           APK_FILENAME="chat-ocong-v${APK_NAME}.apk"
           cp "$RELEASE_APK" "dist-release/${APK_FILENAME}"
@@ -927,11 +1144,11 @@ jobs:
           name: release-android-apk
           path: apk/dist-release/
           if-no-files-found: error
-          retention-days: 3
+          retention-days: 14
 
   publish-release:
     name: Publish Unified GitHub Release -> JBHPocong/chat-ocongai
-    needs: [prepare-version, build-desktop-linux, build-desktop-windows, build-android]
+    needs: [prepare-version, build-rust-native, build-desktop-linux, build-desktop-windows, build-android]
     if: always() && needs.prepare-version.result == 'success'
     permissions:
       contents: write
@@ -941,6 +1158,7 @@ jobs:
       - name: Check Required Platform Jobs (Abort Before Publishing)
         env:
           SOURCE_IS_TAG: ${{ needs.prepare-version.outputs.source_is_tag }}
+          RUST_RES: ${{ needs.build-rust-native.result }}
           LINUX_RES: ${{ needs.build-desktop-linux.result }}
           WIN_RES: ${{ needs.build-desktop-windows.result }}
           ANDROID_RES: ${{ needs.build-android.result }}
@@ -948,7 +1166,7 @@ jobs:
           FAILED=0
 
           if [ "${SOURCE_IS_TAG:-false}" = "true" ]; then
-            for entry in "build-desktop-linux:${LINUX_RES}" "build-desktop-windows:${WIN_RES}" "build-android:${ANDROID_RES}"; do
+            for entry in "build-rust-native:${RUST_RES}" "build-desktop-linux:${LINUX_RES}" "build-desktop-windows:${WIN_RES}" "build-android:${ANDROID_RES}"; do
               JOB_NAME="${entry%%:*}"
               JOB_STAT="${entry#*:}"
               if [ "$JOB_STAT" != "success" ]; then
@@ -957,6 +1175,10 @@ jobs:
               fi
             done
           else
+            if [ "$RUST_RES" != "success" ] && [ "$RUST_RES" != "skipped" ]; then
+              echo "::error::Job build-rust-native berakhir dengan status: ${RUST_RES}"
+              FAILED=1
+            fi
             if [ "$LINUX_RES" != "success" ] && [ "$LINUX_RES" != "skipped" ]; then
               echo "::error::Job build-desktop-linux berakhir dengan status: ${LINUX_RES}"
               FAILED=1
@@ -1026,6 +1248,10 @@ jobs:
           WIN_RES: ${{ needs.build-desktop-windows.result }}
           LINUX_RES: ${{ needs.build-desktop-linux.result }}
           ANDROID_RES: ${{ needs.build-android.result }}
+          SOURCE_SHA: ${{ needs.prepare-version.outputs.source_sha }}
+          ENABLE_ONNX: ${{ needs.build-rust-native.outputs.enable_onnx_feature || 'true' }}
+          ORT_VERSION: ${{ needs.build-rust-native.outputs.ort_version || env.ORT_VERSION_DEFAULT }}
+          SUPERTONIC3_REPO: ${{ env.SUPERTONIC3_REPO }}
           RELEASE_ASSETS_DIR: release-assets
           RELEASE_STATUS_DIR: release-statuses
         run: |
