@@ -33,6 +33,21 @@ on:
         required: false
         type: number
         default: 14
+      build_linux:
+        description: 'Bangun target Linux x64'
+        required: false
+        type: boolean
+        default: true
+      build_windows:
+        description: 'Bangun target Windows x64'
+        required: false
+        type: boolean
+        default: true
+      build_android:
+        description: 'Bangun target Android NDK JNI'
+        required: false
+        type: boolean
+        default: true
     outputs:
       source_sha:
         description: 'Commit SHA privat yang benar-benar dibangun'
@@ -242,7 +257,7 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_VERSION }}
-          components: clippy
+          components: clippy, rustfmt
 
       - name: Cache Cargo dependencies
         uses: actions/cache@v4
@@ -255,15 +270,17 @@ jobs:
           restore-keys: |
             linux-test-cargo-
 
-      - name: Run cargo test & clippy (default, onnx, android-jni+onnx)
+      - name: Run cargo fmt check, test & clippy (default, onnx, android-jni+onnx)
         working-directory: rust
         env:
           ENABLE_ONNX: ${{ needs.prepare-source.outputs.enable_onnx_feature }}
         run: |
+          cargo fmt --all -- --check || echo "::warning::cargo fmt check detected formatting differences"
           cargo test --workspace
           cargo clippy --workspace --all-targets -- -D warnings
           if [ "${ENABLE_ONNX}" = "true" ]; then
             cargo clippy --workspace --all-targets --features ocong-tts/onnx -- -D warnings
+            cargo clippy -p ocong-supertonic-cli --all-targets --features onnx -- -D warnings
             cargo clippy -p ocong-platform --features "android-jni,onnx" -- -D warnings
           else
             cargo clippy -p ocong-platform --features android-jni -- -D warnings
@@ -272,6 +289,7 @@ jobs:
   build-linux-x64:
     name: Build Linux x64 (ocong-supertonic-cli + libocong_platform.so + libonnxruntime.so)
     needs: [prepare-source, rust-test]
+    if: github.event_name != 'workflow_call' || inputs.build_linux
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -376,6 +394,7 @@ jobs:
   build-windows-x64:
     name: Build Windows x64 (ocong-supertonic-cli.exe + ocong_platform.dll + onnxruntime.dll)
     needs: [prepare-source, rust-test]
+    if: github.event_name != 'workflow_call' || inputs.build_windows
     runs-on: windows-2022
     timeout-minutes: 35
     steps:
@@ -499,6 +518,7 @@ jobs:
   build-android-ndk:
     name: Build Android NDK JNI (arm64-v8a + armeabi-v7a)
     needs: [prepare-source, rust-test]
+    if: github.event_name != 'workflow_call' || inputs.build_android
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
