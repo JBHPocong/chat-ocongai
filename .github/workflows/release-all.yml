@@ -408,6 +408,10 @@ jobs:
           CORE_STATUS_JSON="$(build-resources/rust/ocong-supertonic-cli --core-status)"
           printf '%s\n' "$CORE_STATUS_JSON"
           python3 -c 'import json, sys; d=json.loads(sys.argv[1]); assert d.get("onnxFeatureEnabled") is True, f"onnxFeatureEnabled must be true: {d}"' "$CORE_STATUS_JSON"
+          if find build-resources/rust -type f \( -name '*.exe' -o -name '*.dll' \) | grep -q .; then
+            echo "::error::Binary Windows (.exe/.dll) terdeteksi di staging Linux build-resources/rust"
+            exit 1
+          fi
           ls -lhR build-resources/rust
 
       - name: Generate Icons, Verify Monaco Bundle & Stage Resources
@@ -418,8 +422,10 @@ jobs:
           npm run verify:monaco
           npm run prepare:resources:strict
 
-      - name: Run Desktop Unit Tests
-        run: npm test
+      - name: Run Desktop Syntax Checks & Unit Tests
+        run: |
+          node --check src/main.cjs src/rust-core-bridge.cjs src/pty-manager.cjs
+          npm test
 
       - name: Package Linux AppImage
         id: pkg_appimage
@@ -762,6 +768,9 @@ jobs:
             throw "ocong-supertonic-cli.exe --core-status melaporkan onnxFeatureEnabled=false"
           }
           Write-Host "WINDOWS_NATIVE_METADATA_OK $($meta | ConvertTo-Json -Compress)"
+          if (Get-ChildItem -Path "build-resources\rust" -Recurse -File -Filter "*.so") {
+            throw "Binary Linux (.so) terdeteksi di staging Windows build-resources\rust"
+          }
           Get-ChildItem -Path "build-resources\rust" | Select-Object Name, Length
 
       - name: Generate Icons, Verify Monaco Bundle & Stage Resources
@@ -777,10 +786,12 @@ jobs:
           npm run prepare:resources:strict
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Run Desktop Unit Tests
+      - name: Run Desktop Syntax Checks & Unit Tests
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          node --check src\main.cjs src\rust-core-bridge.cjs src\pty-manager.cjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -1089,6 +1100,22 @@ jobs:
           print("ANDROID_NATIVE_METADATA_OK", json.dumps(meta))
           PY
 
+          python3 - <<'PY'
+          import pathlib, re, sys
+          gradle_text = pathlib.Path("app/build.gradle.kts").read_text(encoding="utf-8")
+          if 'applicationId = "com.chatocong"' not in gradle_text:
+              sys.exit("app/build.gradle.kts missing applicationId = \"com.chatocong\"")
+          kt_text = pathlib.Path("app/src/main/java/com/example/hybrid/OcongRustBridge.kt").read_text(encoding="utf-8")
+          rs_text = pathlib.Path("../rust/crates/ocong-platform/src/lib.rs").read_text(encoding="utf-8")
+          kt_syms = sorted(set(re.findall(r'private\s+external\s+fun\s+(native[A-Za-z0-9_]+)\s*\(', kt_text)))
+          if not kt_syms:
+              sys.exit("No native JNI methods found in OcongRustBridge.kt")
+          missing = [s for s in kt_syms if f"Java_com_example_hybrid_OcongRustBridge_{s}" not in rs_text]
+          if missing:
+              sys.exit(f"Missing Rust JNI exports in ocong-platform/src/lib.rs: {missing}")
+          print(f"ANDROID_JNI_PARITY_OK ({len(kt_syms)} symbols)")
+          PY
+
           mkdir -p app/src/main/jniLibs/arm64-v8a app/src/main/jniLibs/armeabi-v7a
           for abi in arm64-v8a armeabi-v7a; do
             for lib in libocong_platform.so libonnxruntime.so; do
@@ -1097,6 +1124,12 @@ jobs:
             done
           done
           file app/src/main/jniLibs/arm64-v8a/*.so app/src/main/jniLibs/armeabi-v7a/*.so
+          for lib in app/src/main/jniLibs/arm64-v8a/*.so; do
+            file "$lib" | grep -Eq 'ELF 64-bit.*(aarch64|ARM aarch64)' || { echo "::error::ABI arm64-v8a tidak valid pada $lib"; exit 1; }
+          done
+          for lib in app/src/main/jniLibs/armeabi-v7a/*.so; do
+            file "$lib" | grep -Eq 'ELF 32-bit.*ARM' || { echo "::error::ABI armeabi-v7a tidak valid pada $lib"; exit 1; }
+          done
           ls -lhR app/src/main/jniLibs
 
       - name: Build Signed Release APK
