@@ -400,6 +400,10 @@ jobs:
           cp "${RUST_STAGE_DIR}/libocong_platform.so" build-resources/rust/libocong_platform.so
           cp -L "${RUST_STAGE_DIR}/lib/libonnxruntime.so" build-resources/rust/lib/libonnxruntime.so
           chmod 755 build-resources/rust/ocong-supertonic-cli
+          chmod 644 build-resources/rust/libocong_platform.so build-resources/rust/lib/libonnxruntime.so
+          test -x build-resources/rust/ocong-supertonic-cli
+          test -r build-resources/rust/libocong_platform.so
+          test -r build-resources/rust/lib/libonnxruntime.so
           test -f build-resources/rust/lib/libonnxruntime.so && test ! -L build-resources/rust/lib/libonnxruntime.so
           file build-resources/rust/ocong-supertonic-cli build-resources/rust/libocong_platform.so build-resources/rust/lib/libonnxruntime.so | tee /tmp/linux-native-file.txt
           grep -Eq 'ELF 64-bit.*x86-64' /tmp/linux-native-file.txt
@@ -423,7 +427,10 @@ jobs:
           npm run prepare:resources:strict
 
       - name: Run Desktop Syntax Checks & Unit Tests
+        env:
+          OCONG_SUPERTONIC_BIN: ${{ github.workspace }}/desktop/build-resources/rust/ocong-supertonic-cli
         run: |
+          test -x "$OCONG_SUPERTONIC_BIN"
           node --check src/main.cjs src/rust-core-bridge.cjs src/pty-manager.cjs
           npm test
 
@@ -463,6 +470,8 @@ jobs:
             test -s "dist/linux-unpacked/resources/rust/$rust_rel" || { echo "::error::Missing or empty Rust/ONNX asset in AppImage unpacked output: resources/rust/$rust_rel"; exit 1; }
           done
           test -x dist/linux-unpacked/resources/rust/ocong-supertonic-cli
+          test -r dist/linux-unpacked/resources/rust/libocong_platform.so
+          test -r dist/linux-unpacked/resources/rust/lib/libonnxruntime.so
           test ! -L dist/linux-unpacked/resources/rust/lib/libonnxruntime.so
           if [ -f dist/latest-linux.yml ]; then
             cp dist/latest-linux.yml /tmp/latest-linux.appimage.yml
