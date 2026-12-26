@@ -201,9 +201,10 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Capture Immutable Source Commit SHA & Verify Rust Workspace
+      - name: Capture Immutable Source Commit SHA & Static Workspace Audit
         id: source_meta
         env:
+          EXPECTED_CALL_SHA: ${{ inputs.source_sha }}
           SOURCE_REF: ${{ steps.inputs.outputs.source_ref }}
           ENABLE_ONNX: ${{ steps.inputs.outputs.enable_onnx_feature }}
           ORT_VERSION: ${{ steps.inputs.outputs.ort_version }}
@@ -214,6 +215,66 @@ jobs:
             exit 1
           fi
           SOURCE_SHA="$(git rev-parse HEAD)"
+          if [ -n "${EXPECTED_CALL_SHA:-}" ] && [ "$SOURCE_SHA" != "$EXPECTED_CALL_SHA" ]; then
+            echo "::error::Source SHA mismatch pada prepare-source (expected=${EXPECTED_CALL_SHA}, actual=${SOURCE_SHA})."
+            exit 1
+          fi
+
+          node - <<'NODE'
+          const fs = require('node:fs');
+          const cargoToml = fs.readFileSync('rust/Cargo.toml', 'utf8');
+          const requiredCrates = [
+            'crates/ocong-core',
+            'crates/ocong-runtime',
+            'crates/ocong-filesystem',
+            'crates/ocong-coding',
+            'crates/ocong-git',
+            'crates/ocong-terminal',
+            'crates/ocong-network',
+            'crates/ocong-voice',
+            'crates/ocong-tts',
+            'crates/ocong-platform',
+            'crates/ocong-cli',
+          ];
+          for (const rel of requiredCrates) {
+            if (!cargoToml.includes(`"${rel}"`) || !fs.existsSync(`rust/${rel}/Cargo.toml`)) {
+              throw new Error(`Rust workspace crate wajib tidak lengkap: ${rel}`);
+            }
+          }
+
+          const desktopPkg = JSON.parse(fs.readFileSync('desktop/package.json', 'utf8'));
+          const extra = desktopPkg?.build?.extraResources || [];
+          const hasRustResource = extra.some((e) => e && e.from === 'build-resources/rust' && e.to === 'rust');
+          if (!hasRustResource) {
+            throw new Error('desktop/package.json harus menyertakan build-resources/rust -> rust di extraResources.');
+          }
+          if (!desktopPkg?.dependencies?.['node-pty']) {
+            throw new Error('desktop/package.json wajib mempertahankan fallback node-pty.');
+          }
+          if (!fs.existsSync('desktop/src/rust-core-bridge.cjs')) {
+            throw new Error('desktop/src/rust-core-bridge.cjs tidak ditemukan.');
+          }
+
+          const gradle = fs.readFileSync('apk/app/build.gradle.kts', 'utf8');
+          if (!/applicationId\s*=\s*"com\.chatocong"/.test(gradle)) {
+            throw new Error('apk/app/build.gradle.kts harus mempertahankan applicationId = "com.chatocong".');
+          }
+
+          const kt = fs.readFileSync('apk/app/src/main/java/com/example/hybrid/OcongRustBridge.kt', 'utf8');
+          const jniRs = fs.readFileSync('rust/crates/ocong-platform/src/lib.rs', 'utf8');
+          const externals = [...kt.matchAll(/private\s+external\s+fun\s+(native[A-Za-z0-9_]+)\s*\(/g)].map((m) => m[1]);
+          if (externals.length === 0) {
+            throw new Error('OcongRustBridge.kt tidak mendeklarasikan fungsi JNI native.');
+          }
+          for (const fnName of externals) {
+            const sym = `Java_com_example_hybrid_OcongRustBridge_${fnName}`;
+            if (!jniRs.includes(sym)) {
+              throw new Error(`Simbol JNI Rust hilang untuk ${fnName}: ${sym}`);
+            }
+          }
+          console.log(`STATIC_WORKSPACE_AUDIT_OK crates=${requiredCrates.length} jniSymbols=${externals.length}`);
+          NODE
+
           echo "source_sha=${SOURCE_SHA}" >> "$GITHUB_OUTPUT"
           echo "Checked out ${SOURCE_REPO} @ ${SOURCE_SHA}"
           {
@@ -270,12 +331,15 @@ jobs:
           restore-keys: |
             linux-test-cargo-
 
-      - name: Run cargo fmt check, test & clippy (default, onnx, android-jni+onnx)
+      - name: Run cargo metadata, check, fmt, test & clippy (default, onnx, android-jni+onnx)
         working-directory: rust
         env:
           ENABLE_ONNX: ${{ needs.prepare-source.outputs.enable_onnx_feature }}
         run: |
+          cargo metadata --no-deps --offline --format-version 1 > /dev/null
           cargo fmt --all -- --check || echo "::warning::cargo fmt check detected formatting differences"
+          cargo check --workspace
+          cargo check -p ocong-platform --features android-jni
           cargo test --workspace
           cargo clippy --workspace --all-targets -- -D warnings
           if [ "${ENABLE_ONNX}" = "true" ]; then
