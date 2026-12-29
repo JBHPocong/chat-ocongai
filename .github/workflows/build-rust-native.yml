@@ -1225,7 +1225,7 @@ jobs:
           ndk-version: r27c
 
       - name: Install cargo-ndk
-        run: cargo install cargo-ndk --locked
+        run: cargo install cargo-ndk --version 3.5.4 --locked
 
       - name: Cache Cargo Android
         uses: actions/cache@v4
