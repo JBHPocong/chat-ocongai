@@ -804,7 +804,15 @@ jobs:
           print(json.dumps(out, indent=2))
           PY
 
-          (cd dist-release && find . -type f ! -name 'SHA256SUMS.txt' | sort | xargs sha256sum > SHA256SUMS.txt)
+          (
+            cd dist-release
+            : > SHA256SUMS.txt
+            while IFS= read -r -d '' f; do
+              sha256sum -- "${f#./}" >> SHA256SUMS.txt
+            done < <(LC_ALL=C find . -type f ! -name 'SHA256SUMS.txt' -print0 | LC_ALL=C sort -z)
+            test -s SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
           ls -lhR dist-release
 
       - name: Upload Linux x64 native artifact
@@ -1038,7 +1046,7 @@ jobs:
               if ($null -ne $Expected.size -and $actualSize -ne $Expected.size) {
                 throw "Ukuran zip tidak cocok: actual=$actualSize expected=$($Expected.size)"
               }
-              $actualSha = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+              $actualSha = (Get-FileHash -LiteralPath $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
               if ($actualSha -ne $Expected.sha256) {
                 throw "SHA-256 zip tidak cocok: actual=$actualSha expected=$($Expected.sha256)"
               }
@@ -1173,8 +1181,11 @@ jobs:
           Set-Content -Path "dist-release\build-metadata.json" -Value $meta -Encoding UTF8
 
           $checksumLines = Get-ChildItem -Path "dist-release" -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" } | Sort-Object Name | ForEach-Object {
-            $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
             "$hash  $($_.Name)"
+          }
+          if (-not $checksumLines -or $checksumLines.Count -eq 0) {
+            throw "Tidak ada file artifact Windows untuk dihitung checksum."
           }
           Set-Content -Path "dist-release\SHA256SUMS.txt" -Value ($checksumLines -join "`n") -Encoding UTF8
           Get-ChildItem -Path "dist-release" | Select-Object Name, Length
@@ -1646,7 +1657,15 @@ jobs:
           print(json.dumps(out, indent=2))
           PY
 
-          (cd dist-release && find . -type f ! -name 'SHA256SUMS.txt' | sort | xargs sha256sum > SHA256SUMS.txt)
+          (
+            cd dist-release
+            : > SHA256SUMS.txt
+            while IFS= read -r -d '' f; do
+              sha256sum -- "${f#./}" >> SHA256SUMS.txt
+            done < <(LC_ALL=C find . -type f ! -name 'SHA256SUMS.txt' -print0 | LC_ALL=C sort -z)
+            test -s SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
           ls -lhR dist-release
 
       - name: Upload Android native .so artifact
