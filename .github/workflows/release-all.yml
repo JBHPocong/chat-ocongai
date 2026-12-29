@@ -462,7 +462,7 @@ jobs:
           fi
 
       - name: Prepare Flat Linux Release Staging Directory
-        if: always()
+        if: ${{ !cancelled() && steps.pkg_tauri_linux.outcome != 'skipped' }}
         env:
           BUILD_VER: ${{ needs.prepare-version.outputs.desktop_version }}
           RELEASE_TAG: ${{ needs.prepare-version.outputs.release_tag }}
@@ -474,9 +474,9 @@ jobs:
           cp src-tauri/target/release/bundle/deb/*.deb dist-release/ 2>/dev/null || true
           cp src-tauri/target/release/bundle/rpm/*.rpm dist-release/ 2>/dev/null || true
           cp src-tauri/target/release/bundle/latest.json dist-release/ 2>/dev/null || true
-          APPIMAGE_OK=$(ls dist-release/*.AppImage >/dev/null 2>&1 && echo success || echo failure)
-          DEB_OK=$(ls dist-release/*.deb >/dev/null 2>&1 && echo success || echo failure)
-          RPM_OK=$(ls dist-release/*.rpm >/dev/null 2>&1 && echo success || echo failure)
+          APPIMAGE_OK=$(find dist-release -maxdepth 1 -type f -name '*.AppImage' -size +0c 2>/dev/null | grep -q . && echo success || echo failure)
+          DEB_OK=$(find dist-release -maxdepth 1 -type f -name '*.deb' -size +0c 2>/dev/null | grep -q . && echo success || echo failure)
+          RPM_OK=$(find dist-release -maxdepth 1 -type f -name '*.rpm' -size +0c 2>/dev/null | grep -q . && echo success || echo failure)
           cat > dist-release/status/build-status-linux.json <<EOF
           {
             "linux-appimage": "${APPIMAGE_OK}",
@@ -486,6 +486,8 @@ jobs:
           EOF
           python3 - <<'PY' > dist-release/metadata/build-metadata.json
           import datetime, json, os
+          ort_path = "build-resources/runtime/libonnxruntime.so"
+          ort_present = os.path.isfile(ort_path) and os.path.getsize(ort_path) > 0
           print(json.dumps({
               "appName": "Chat OcongAI",
               "packageId": "com.chatocong.desktop",
@@ -500,8 +502,8 @@ jobs:
               "rustCore": "tauri-2-rust-in-process",
               "ptyBackend": "rust-unix-pty",
               "supertonicRepo": os.environ["SUPERTONIC3_REPO"],
-              "onnxRuntimeEnabled": True,
-              "onnxFeatureAvailable": True,
+              "onnxRuntimeEnabled": ort_present,
+              "onnxFeatureAvailable": ort_present,
               "ortVersion": os.environ["ORT_VER"],
               "builtAt": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
           }, indent=2))
@@ -510,20 +512,20 @@ jobs:
           ls -la dist-release/ dist-release/metadata/
 
       - name: Upload Linux Release Staging Artifact
-        if: always()
+        if: ${{ !cancelled() && steps.pkg_tauri_linux.outcome != 'skipped' }}
         uses: actions/upload-artifact@v4
         with:
           name: chat-ocongai-linux-x64
           path: desktop/dist-release/
-          if-no-files-found: warn
+          if-no-files-found: error
           retention-days: 14
 
       - name: Verify All Linux Targets Succeeded
-        if: always()
+        if: ${{ !cancelled() && steps.pkg_tauri_linux.outcome != 'skipped' }}
         run: |
-          APPIMAGE_OK=$(ls dist-release/*.AppImage >/dev/null 2>&1 && echo success || echo failure)
-          DEB_OK=$(ls dist-release/*.deb >/dev/null 2>&1 && echo success || echo failure)
-          RPM_OK=$(ls dist-release/*.rpm >/dev/null 2>&1 && echo success || echo failure)
+          APPIMAGE_OK=$(find dist-release -maxdepth 1 -type f -name '*.AppImage' -size +0c 2>/dev/null | grep -q . && echo success || echo failure)
+          DEB_OK=$(find dist-release -maxdepth 1 -type f -name '*.deb' -size +0c 2>/dev/null | grep -q . && echo success || echo failure)
+          RPM_OK=$(find dist-release -maxdepth 1 -type f -name '*.rpm' -size +0c 2>/dev/null | grep -q . && echo success || echo failure)
           echo "## Linux Release Build Status (Tauri 2)" >> "$GITHUB_STEP_SUMMARY"
           echo "- AppImage: ${APPIMAGE_OK}" >> "$GITHUB_STEP_SUMMARY"
           echo "- DEB: ${DEB_OK}" >> "$GITHUB_STEP_SUMMARY"
@@ -720,7 +722,7 @@ jobs:
           if (-not $msi -or $msi.Length -eq 0) { throw "Installer MSI (.msi) Tauri 2 gagal dibuat atau kosong" }
 
       - name: Prepare Flat Windows Release Staging Directory
-        if: always()
+        if: ${{ !cancelled() && steps.pkg_nsis.outcome != 'skipped' }}
         shell: pwsh
         env:
           BUILD_VER: ${{ needs.prepare-version.outputs.desktop_version }}
@@ -733,8 +735,9 @@ jobs:
           Copy-Item "src-tauri\target\release\bundle\nsis\*.exe" "dist-release\" -ErrorAction SilentlyContinue
           Copy-Item "src-tauri\target\release\bundle\msi\*.msi" "dist-release\" -ErrorAction SilentlyContinue
           Copy-Item "src-tauri\target\release\bundle\latest.json" "dist-release\" -ErrorAction SilentlyContinue
-          $nsisOk = if (Get-ChildItem "dist-release" -Filter "*.exe" -ErrorAction SilentlyContinue) { "success" } else { "failure" }
-          $msiOk = if (Get-ChildItem "dist-release" -Filter "*.msi" -ErrorAction SilentlyContinue) { "success" } else { "failure" }
+          $nsisOk = if (Get-ChildItem "dist-release" -Filter "*.exe" -File -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 0 }) { "success" } else { "failure" }
+          $msiOk = if (Get-ChildItem "dist-release" -Filter "*.msi" -File -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 0 }) { "success" } else { "failure" }
+          $ortPresent = (Test-Path "build-resources\runtime\onnxruntime.dll" -PathType Leaf) -and ((Get-Item "build-resources\runtime\onnxruntime.dll").Length -gt 0)
           $statusObj = @{
             "win-nsis" = $nsisOk
             "win-msi"  = $msiOk
@@ -754,8 +757,8 @@ jobs:
             rustCore = "tauri-2-rust-in-process"
             ptyBackend = "rust-windows-pipe-fallback"
             supertonicRepo = $env:SUPERTONIC3_REPO
-            onnxRuntimeEnabled = $true
-            onnxFeatureAvailable = $true
+            onnxRuntimeEnabled = $ortPresent
+            onnxFeatureAvailable = $ortPresent
             ortVersion = $env:ORT_VER
             builtAt = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
           } | ConvertTo-Json -Depth 4
@@ -768,20 +771,20 @@ jobs:
           Get-ChildItem -Path "dist-release" -Recurse | Select-Object FullName, Length
 
       - name: Upload Windows Release Staging Artifact
-        if: always()
+        if: ${{ !cancelled() && steps.pkg_nsis.outcome != 'skipped' }}
         uses: actions/upload-artifact@v4
         with:
           name: chat-ocongai-windows-x64
           path: desktop/dist-release/
-          if-no-files-found: warn
+          if-no-files-found: error
           retention-days: 14
 
       - name: Verify Windows Primary NSIS Target (MSI Failure Isolated)
-        if: always()
+        if: ${{ !cancelled() && steps.pkg_nsis.outcome != 'skipped' }}
         shell: pwsh
         run: |
-          $nsisOk = if (Get-ChildItem "dist-release" -Filter "*.exe" -ErrorAction SilentlyContinue) { "success" } else { "failure" }
-          $msiOk = if (Get-ChildItem "dist-release" -Filter "*.msi" -ErrorAction SilentlyContinue) { "success" } else { "failure" }
+          $nsisOk = if (Get-ChildItem "dist-release" -Filter "*.exe" -File -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 0 }) { "success" } else { "failure" }
+          $msiOk = if (Get-ChildItem "dist-release" -Filter "*.msi" -File -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 0 }) { "success" } else { "failure" }
           Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "## Windows Release Build Status (Tauri 2)"
           Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- NSIS (.exe): $nsisOk"
           Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- MSI (.msi): $msiOk"
