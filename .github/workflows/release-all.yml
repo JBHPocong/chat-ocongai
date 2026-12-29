@@ -469,11 +469,11 @@ jobs:
           SOURCE_SHA: ${{ needs.prepare-version.outputs.source_sha }}
           ORT_VER: ${{ needs.build-rust-native.outputs.ort_version || env.ORT_VERSION_DEFAULT }}
         run: |
-          mkdir -p dist-release/status dist-release/metadata
+          mkdir -p dist-release/status dist-release/metadata dist-release/updater-fragments
           cp src-tauri/target/release/bundle/appimage/*.AppImage dist-release/ 2>/dev/null || true
           cp src-tauri/target/release/bundle/deb/*.deb dist-release/ 2>/dev/null || true
           cp src-tauri/target/release/bundle/rpm/*.rpm dist-release/ 2>/dev/null || true
-          cp src-tauri/target/release/bundle/latest.json dist-release/ 2>/dev/null || true
+          cp src-tauri/target/release/bundle/latest.json dist-release/updater-fragments/latest-linux.json 2>/dev/null || true
           APPIMAGE_OK=$(find dist-release -maxdepth 1 -type f -name '*.AppImage' -size +0c 2>/dev/null | grep -q . && echo success || echo failure)
           DEB_OK=$(find dist-release -maxdepth 1 -type f -name '*.deb' -size +0c 2>/dev/null | grep -q . && echo success || echo failure)
           RPM_OK=$(find dist-release -maxdepth 1 -type f -name '*.rpm' -size +0c 2>/dev/null | grep -q . && echo success || echo failure)
@@ -750,17 +750,19 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path "dist-release\status" | Out-Null
           New-Item -ItemType Directory -Force -Path "dist-release\metadata" | Out-Null
+          New-Item -ItemType Directory -Force -Path "dist-release\updater-fragments" | Out-Null
           Copy-Item "src-tauri\target\release\bundle\nsis\*.exe" "dist-release\" -ErrorAction SilentlyContinue
           Copy-Item "src-tauri\target\release\bundle\msi\*.msi" "dist-release\" -ErrorAction SilentlyContinue
-          Copy-Item "src-tauri\target\release\bundle\latest.json" "dist-release\" -ErrorAction SilentlyContinue
+          Copy-Item "src-tauri\target\release\bundle\latest.json" "dist-release\updater-fragments\latest-windows.json" -ErrorAction SilentlyContinue
           $nsisOk = if (Get-ChildItem "dist-release" -Filter "*.exe" -File -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 0 }) { "success" } else { "failure" }
           $msiOk = if (Get-ChildItem "dist-release" -Filter "*.msi" -File -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 0 }) { "success" } else { "failure" }
           $ortPresent = (Test-Path "build-resources\runtime\onnxruntime.dll" -PathType Leaf) -and ((Get-Item "build-resources\runtime\onnxruntime.dll").Length -gt 0)
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
           $statusObj = @{
             "win-nsis" = $nsisOk
             "win-msi"  = $msiOk
           } | ConvertTo-Json
-          Set-Content -Path "dist-release\status\build-status-windows.json" -Value $statusObj -Encoding UTF8
+          [System.IO.File]::WriteAllText((Join-Path (Resolve-Path "dist-release\status").Path "build-status-windows.json"), ($statusObj + "`n"), $utf8NoBom)
           $buildMeta = [ordered]@{
             appName = "Chat OcongAI"
             packageId = "com.chatocong.desktop"
@@ -780,7 +782,7 @@ jobs:
             ortVersion = $env:ORT_VER
             builtAt = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
           } | ConvertTo-Json -Depth 4
-          Set-Content -Path "dist-release\metadata\build-metadata.json" -Value $buildMeta -Encoding UTF8
+          [System.IO.File]::WriteAllText((Join-Path (Resolve-Path "dist-release\metadata").Path "build-metadata.json"), ($buildMeta + "`n"), $utf8NoBom)
           $sumLines = Get-ChildItem -Path "dist-release" -File | Sort-Object Name | ForEach-Object {
             $h = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
             "$h  $($_.Name)"
@@ -788,7 +790,7 @@ jobs:
           if (-not $sumLines -or $sumLines.Count -eq 0) {
             throw "Tidak ada file paket Windows untuk dihitung checksum."
           }
-          Set-Content -Path "dist-release\metadata\SHA256SUMS.txt" -Value ($sumLines -join "`n") -Encoding UTF8
+          [System.IO.File]::WriteAllText((Join-Path (Resolve-Path "dist-release\metadata").Path "SHA256SUMS.txt"), (($sumLines -join "`n") + "`n"), $utf8NoBom)
           Get-ChildItem -Path "dist-release" -Recurse | Select-Object FullName, Length
 
       - name: Upload Windows Release Staging Artifact
@@ -1199,7 +1201,7 @@ jobs:
           node-version: '22'
 
       - name: Download Built Release Artifacts
-        run: mkdir -p release-assets release-statuses
+        run: mkdir -p release-assets release-statuses release-updater-fragments
 
       - name: Download Linux Desktop Artifacts
         if: needs.build-desktop-linux.result == 'success'
@@ -1241,13 +1243,19 @@ jobs:
           SUPERTONIC3_REPO: ${{ env.SUPERTONIC3_REPO }}
           RELEASE_ASSETS_DIR: release-assets
           RELEASE_STATUS_DIR: release-statuses
+          RELEASE_UPDATER_FRAGMENTS_DIR: release-updater-fragments
         run: |
           if [ -d release-assets/status ]; then
             mv release-assets/status/*.json release-statuses/ 2>/dev/null || true
             rm -rf release-assets/status
           fi
+          if [ -d release-assets/updater-fragments ]; then
+            mv release-assets/updater-fragments/*.json release-updater-fragments/ 2>/dev/null || true
+            rm -rf release-assets/updater-fragments
+          fi
           rm -rf release-assets/metadata
-          ls -la release-assets/ release-statuses/
+          # Merge Linux & Windows latest.json fragments into canonical release-assets/latest.json
+          ls -la release-assets/ release-statuses/ release-updater-fragments/
           node scripts/release/generate-release-manifest.mjs
           echo "=== SHA256SUMS.txt ==="
           cat release-assets/SHA256SUMS.txt
