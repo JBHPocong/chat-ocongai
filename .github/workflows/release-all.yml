@@ -310,8 +310,8 @@ jobs:
       enable_onnx_feature: true
       ort_version: '1.32.0'
       artifact_retention_days: 14
-      build_linux: false
-      build_windows: false
+      build_linux: ${{ needs.prepare-version.outputs.build_desktop_linux == 'true' }}
+      build_windows: ${{ needs.prepare-version.outputs.build_desktop_windows == 'true' }}
       build_android: ${{ needs.prepare-version.outputs.build_android == 'true' }}
     secrets: inherit
 
@@ -374,7 +374,48 @@ jobs:
       - name: Install Tauri CLI
         run: npm install --no-audit --no-fund
 
-      - name: Generate Icons, Verify Monaco Bundle & Stage Resources
+      - name: Download Verified Linux ONNX Runtime Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ocong-rust-linux-x64
+          path: ${{ runner.temp }}/ocong-rust-linux-x64
+
+      - name: Verify & Stage Linux ONNX Runtime (runtime-only, zero sidecar)
+        env:
+          EXPECTED_SOURCE_SHA: ${{ needs.prepare-version.outputs.source_sha }}
+          RUST_STAGE_DIR: ${{ runner.temp }}/ocong-rust-linux-x64
+        run: |
+          set -euo pipefail
+          test -f "${RUST_STAGE_DIR}/build-metadata.json"
+          test -f "${RUST_STAGE_DIR}/SHA256SUMS.txt"
+          (cd "${RUST_STAGE_DIR}" && sha256sum -c SHA256SUMS.txt)
+          python3 - <<'PY'
+          import json, os, sys
+          meta_path = os.path.join(os.environ["RUST_STAGE_DIR"], "build-metadata.json")
+          with open(meta_path, "r", encoding="utf-8-sig") as f:
+              meta = json.load(f)
+          if meta.get("sourceSha") != os.environ["EXPECTED_SOURCE_SHA"]:
+              sys.exit(f"Linux native sourceSha mismatch: expected={os.environ['EXPECTED_SOURCE_SHA']} actual={meta.get('sourceSha')}")
+          if meta.get("platform") != "linux-x64":
+              sys.exit(f"Unexpected native platform: {meta.get('platform')}")
+          if not meta.get("onnxFeatureEnabled"):
+              sys.exit("Linux native artifact harus dibangun dengan enable_onnx_feature=true")
+          if meta.get("supertonicRepo") != os.environ["SUPERTONIC3_REPO"]:
+              sys.exit(f"Unexpected supertonicRepo: {meta.get('supertonicRepo')}")
+          print("LINUX_ORT_METADATA_OK", json.dumps(meta))
+          PY
+          ORT_SRC="${RUST_STAGE_DIR}/lib/libonnxruntime.so"
+          test -f "$ORT_SRC" && test ! -L "$ORT_SRC" && test -s "$ORT_SRC"
+          file "$ORT_SRC" | grep -Eq 'ELF 64-bit.*x86-64' || { echo "::error::ABI Linux ONNX Runtime tidak valid pada $ORT_SRC"; exit 1; }
+          rm -rf build-resources/runtime
+          mkdir -p build-resources/runtime
+          cp -L "$ORT_SRC" build-resources/runtime/libonnxruntime.so
+          chmod 644 build-resources/runtime/libonnxruntime.so
+          ls -lh build-resources/runtime/
+
+      - name: Generate Icons, Verify Monaco Bundle & Stage Resources (ONNX Required)
+        env:
+          REQUIRE_ONNX_RUNTIME: '1'
         run: |
           npm run generate:icons
           npm run verify:monaco
@@ -383,10 +424,10 @@ jobs:
       - name: Run Desktop Migration & Regression Tests
         run: npm test
 
-      - name: Run Rust Backend Tests (Tauri 2 Crate)
-        run: cargo test --manifest-path src-tauri/Cargo.toml
+      - name: Run Rust Backend Tests (Tauri 2 Crate + ONNX Feature)
+        run: cargo test --manifest-path src-tauri/Cargo.toml --features onnx
 
-      - name: Build Tauri 2 Linux Bundles (AppImage / DEB / RPM)
+      - name: Build Tauri 2 Linux Bundles (AppImage / DEB / RPM + ONNX Runtime)
         id: pkg_tauri_linux
         continue-on-error: true
         env:
@@ -395,7 +436,7 @@ jobs:
           set -euo pipefail
           TAURI_VER_CFG="${RUNNER_TEMP}/tauri-version-linux.json"
           node -e "require('node:fs').writeFileSync(process.argv[1], JSON.stringify({ version: process.argv[2] }))" "$TAURI_VER_CFG" "$BUILD_VER"
-          npx tauri build --bundles appimage,deb,rpm --config "$TAURI_VER_CFG"
+          npx tauri build --bundles appimage,deb,rpm --features onnx --config "$TAURI_VER_CFG"
           rm -f "$TAURI_VER_CFG"
 
           for dir in appimage deb rpm; do
@@ -408,6 +449,7 @@ jobs:
             DEB_CONTENTS="$(dpkg-deb -c "$DEB_FILE")"
             printf '%s\n' "$DEB_CONTENTS" | grep -Fq "chat-ocong-desktop" || { echo "::error::Binary chat-ocong-desktop hilang dari DEB"; exit 1; }
             printf '%s\n' "$DEB_CONTENTS" | grep -Eq '\.desktop$' || { echo "::error::Entry .desktop hilang dari DEB"; exit 1; }
+            printf '%s\n' "$DEB_CONTENTS" | grep -Fq "libonnxruntime.so" || { echo "::error::libonnxruntime.so hilang dari DEB"; exit 1; }
           fi
 
           RPM_FILE="$(ls -1 src-tauri/target/release/bundle/rpm/*.rpm 2>/dev/null | head -n 1 || true)"
@@ -416,6 +458,7 @@ jobs:
             RPM_CONTENTS="$(rpm -qlp "$RPM_FILE")"
             printf '%s\n' "$RPM_CONTENTS" | grep -Fq "chat-ocong-desktop" || { echo "::error::Binary chat-ocong-desktop hilang dari RPM"; exit 1; }
             printf '%s\n' "$RPM_CONTENTS" | grep -Eq '\.desktop$' || { echo "::error::Entry .desktop hilang dari RPM"; exit 1; }
+            printf '%s\n' "$RPM_CONTENTS" | grep -Fq "libonnxruntime.so" || { echo "::error::libonnxruntime.so hilang dari RPM"; exit 1; }
           fi
 
       - name: Prepare Flat Linux Release Staging Directory
@@ -457,7 +500,7 @@ jobs:
               "rustCore": "tauri-2-rust-in-process",
               "ptyBackend": "rust-unix-pty",
               "supertonicRepo": os.environ["SUPERTONIC3_REPO"],
-              "onnxRuntimeEnabled": False,
+              "onnxRuntimeEnabled": True,
               "onnxFeatureAvailable": True,
               "ortVersion": os.environ["ORT_VER"],
               "builtAt": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -550,8 +593,66 @@ jobs:
           npm install --no-audit --no-fund
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Generate Icons, Verify Monaco Bundle & Stage Resources
+      - name: Download Verified Windows ONNX Runtime Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ocong-rust-windows-x64
+          path: ${{ runner.temp }}/ocong-rust-windows-x64
+
+      - name: Verify & Stage Windows ONNX Runtime (runtime-only, zero sidecar)
         shell: pwsh
+        env:
+          EXPECTED_SOURCE_SHA: ${{ needs.prepare-version.outputs.source_sha }}
+          RUST_STAGE_DIR: ${{ runner.temp }}\ocong-rust-windows-x64
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = $env:RUST_STAGE_DIR
+          $metaPath = Join-Path $stage "build-metadata.json"
+          $sumsPath = Join-Path $stage "SHA256SUMS.txt"
+          if (-not (Test-Path $metaPath -PathType Leaf) -or -not (Test-Path $sumsPath -PathType Leaf)) {
+            throw "Metadata atau SHA256SUMS.txt hilang pada artifact ocong-rust-windows-x64"
+          }
+          foreach ($line in (Get-Content $sumsPath)) {
+            $t = $line.Trim()
+            if (-not $t) { continue }
+            if ($t -match '^([0-9a-fA-F]{64})\s+(.+)$') {
+              $expected = $matches[1].ToLowerInvariant()
+              $rel = $matches[2].Trim()
+              $full = Join-Path $stage $rel
+              if (-not (Test-Path $full -PathType Leaf)) { throw "File checksum tidak ditemukan: $rel" }
+              $actual = (Get-FileHash -Path $full -Algorithm SHA256).Hash.ToLowerInvariant()
+              if ($actual -ne $expected) { throw "SHA-256 mismatch untuk $rel ($actual != $expected)" }
+            }
+          }
+          $meta = Get-Content $metaPath -Raw | ConvertFrom-Json
+          if ($meta.sourceSha -ne $env:EXPECTED_SOURCE_SHA) { throw "Windows native sourceSha mismatch: $($meta.sourceSha) != $($env:EXPECTED_SOURCE_SHA)" }
+          if ($meta.platform -ne "windows-x64") { throw "Unexpected native platform: $($meta.platform)" }
+          if (-not $meta.onnxFeatureEnabled) { throw "Windows native artifact harus dibangun dengan enable_onnx_feature=true" }
+          if ($meta.supertonicRepo -ne $env:SUPERTONIC3_REPO) { throw "Unexpected supertonicRepo: $($meta.supertonicRepo)" }
+
+          $dllSrc = Join-Path $stage "onnxruntime.dll"
+          if (-not (Test-Path $dllSrc -PathType Leaf) -or (Get-Item $dllSrc).Length -eq 0) {
+            throw "onnxruntime.dll hilang atau kosong di artifact ocong-rust-windows-x64"
+          }
+          $bytes = [System.IO.File]::ReadAllBytes($dllSrc)
+          if ($bytes.Length -lt 64 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) {
+            throw "Header PE/MZ tidak valid pada onnxruntime.dll"
+          }
+          $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+          $machine = [BitConverter]::ToUInt16($bytes, $peOffset + 4)
+          if ($machine -ne 0x8664) {
+            throw ("Arsitektur PE onnxruntime.dll bukan x64 (machine=0x{0:X4})" -f $machine)
+          }
+
+          if (Test-Path "build-resources\runtime") { Remove-Item -Recurse -Force "build-resources\runtime" }
+          New-Item -ItemType Directory -Force -Path "build-resources\runtime" | Out-Null
+          Copy-Item -Force $dllSrc "build-resources\runtime\onnxruntime.dll"
+          Get-ChildItem "build-resources\runtime" | Select-Object Name, Length
+
+      - name: Generate Icons, Verify Monaco Bundle & Stage Resources (ONNX Required)
+        shell: pwsh
+        env:
+          REQUIRE_ONNX_RUNTIME: '1'
         run: |
           $ErrorActionPreference = 'Stop'
           npm run generate:icons
@@ -568,14 +669,14 @@ jobs:
           npm test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Run Rust Backend Tests (Tauri 2 Crate)
+      - name: Run Rust Backend Tests (Tauri 2 Crate + ONNX Feature)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          cargo test --manifest-path src-tauri/Cargo.toml
+          cargo test --manifest-path src-tauri/Cargo.toml --features onnx
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Build Tauri 2 Windows NSIS (.exe)
+      - name: Build Tauri 2 Windows NSIS (.exe + ONNX Runtime)
         id: pkg_nsis
         shell: pwsh
         env:
@@ -588,15 +689,18 @@ jobs:
           if (-not (Test-Path "build-resources\frontend\assets\vendor\monaco\monaco-editor.bundle.js" -PathType Leaf)) {
             throw "Staging Monaco hilang sebelum packaging: build-resources\frontend\assets\vendor\monaco\monaco-editor.bundle.js"
           }
+          if (-not (Test-Path "build-resources\runtime\onnxruntime.dll" -PathType Leaf)) {
+            throw "ONNX Runtime hilang sebelum packaging: build-resources\runtime\onnxruntime.dll"
+          }
           $cfgPath = Join-Path $env:RUNNER_TEMP "tauri-version-win.json"
           node -e "require('node:fs').writeFileSync(process.argv[1], JSON.stringify({ version: process.argv[2] }))" $cfgPath $env:BUILD_VER
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          npx tauri build --bundles nsis --config $cfgPath
+          npx tauri build --bundles nsis --features onnx --config $cfgPath
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $exe = Get-ChildItem -Path "src-tauri\target\release\bundle\nsis" -Filter "*.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
           if (-not $exe -or $exe.Length -eq 0) { throw "Installer NSIS (.exe) Tauri 2 gagal dibuat atau kosong" }
 
-      - name: Build Tauri 2 Windows MSI (Isolated)
+      - name: Build Tauri 2 Windows MSI (Isolated + ONNX Runtime)
         id: pkg_msi
         if: always() && steps.pkg_nsis.outcome == 'success'
         continue-on-error: true
@@ -610,7 +714,7 @@ jobs:
             node -e "require('node:fs').writeFileSync(process.argv[1], JSON.stringify({ version: process.argv[2] }))" $cfgPath $env:BUILD_VER
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-          npx tauri build --bundles msi --config $cfgPath
+          npx tauri build --bundles msi --features onnx --config $cfgPath
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $msi = Get-ChildItem -Path "src-tauri\target\release\bundle\msi" -Filter "*.msi" -ErrorAction SilentlyContinue | Select-Object -First 1
           if (-not $msi -or $msi.Length -eq 0) { throw "Installer MSI (.msi) Tauri 2 gagal dibuat atau kosong" }
@@ -650,7 +754,7 @@ jobs:
             rustCore = "tauri-2-rust-in-process"
             ptyBackend = "rust-windows-pipe-fallback"
             supertonicRepo = $env:SUPERTONIC3_REPO
-            onnxRuntimeEnabled = $false
+            onnxRuntimeEnabled = $true
             onnxFeatureAvailable = $true
             ortVersion = $env:ORT_VER
             builtAt = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
