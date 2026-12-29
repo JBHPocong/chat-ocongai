@@ -508,7 +508,25 @@ jobs:
               "builtAt": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
           }, indent=2))
           PY
-          (cd dist-release && find . -maxdepth 1 -type f | sort | sed 's|^\./||' | xargs -r sha256sum > metadata/SHA256SUMS.txt)
+          (
+            cd dist-release
+            : > metadata/SHA256SUMS.txt
+            expected_count=0
+            while IFS= read -r -d '' f; do
+              expected_count=$((expected_count + 1))
+              sha256sum -- "${f#./}" >> metadata/SHA256SUMS.txt
+            done < <(LC_ALL=C find . -maxdepth 1 -type f -print0 | LC_ALL=C sort -z)
+            if [ "$expected_count" -eq 0 ] || [ ! -s metadata/SHA256SUMS.txt ]; then
+              echo "::error::Tidak ada file paket Linux untuk dihitung checksum."
+              exit 1
+            fi
+            actual_count="$(wc -l < metadata/SHA256SUMS.txt | tr -d '[:space:]')"
+            if [ "$actual_count" != "$expected_count" ]; then
+              echo "::error::Jumlah baris SHA256SUMS.txt ($actual_count) tidak sesuai jumlah file ($expected_count)."
+              exit 1
+            fi
+            sha256sum -c metadata/SHA256SUMS.txt
+          )
           ls -la dist-release/ dist-release/metadata/
 
       - name: Upload Linux Release Staging Artifact
@@ -622,7 +640,7 @@ jobs:
               $rel = $matches[2].Trim()
               $full = Join-Path $stage $rel
               if (-not (Test-Path $full -PathType Leaf)) { throw "File checksum tidak ditemukan: $rel" }
-              $actual = (Get-FileHash -Path $full -Algorithm SHA256).Hash.ToLowerInvariant()
+              $actual = (Get-FileHash -LiteralPath $full -Algorithm SHA256).Hash.ToLowerInvariant()
               if ($actual -ne $expected) { throw "SHA-256 mismatch untuk $rel ($actual != $expected)" }
             }
           }
@@ -764,8 +782,11 @@ jobs:
           } | ConvertTo-Json -Depth 4
           Set-Content -Path "dist-release\metadata\build-metadata.json" -Value $buildMeta -Encoding UTF8
           $sumLines = Get-ChildItem -Path "dist-release" -File | Sort-Object Name | ForEach-Object {
-            $h = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $h = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
             "$h  $($_.Name)"
+          }
+          if (-not $sumLines -or $sumLines.Count -eq 0) {
+            throw "Tidak ada file paket Windows untuk dihitung checksum."
           }
           Set-Content -Path "dist-release\metadata\SHA256SUMS.txt" -Value ($sumLines -join "`n") -Encoding UTF8
           Get-ChildItem -Path "dist-release" -Recurse | Select-Object FullName, Length
@@ -1026,7 +1047,7 @@ jobs:
           mkdir -p dist-release/status dist-release/metadata
           APK_FILENAME="chat-ocong-v${APK_NAME}.apk"
           cp "$RELEASE_APK" "dist-release/${APK_FILENAME}"
-          APK_SHA256="$(sha256sum "dist-release/${APK_FILENAME}" | awk '{print tolower($1)}')"
+          APK_SHA256="$(sha256sum -- "dist-release/${APK_FILENAME}" | awk '{print tolower($1)}')"
           APK_SIZE="$(wc -c < "dist-release/${APK_FILENAME}" | tr -d '[:space:]')"
           RELEASE_DATE="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
           DOWNLOAD_URL="https://github.com/${RELEASE_REPO}/releases/download/${TARGET_RELEASE_TAG}/${APK_FILENAME}"
@@ -1076,7 +1097,19 @@ jobs:
               "builtAt": os.environ["RELEASE_DATE"],
           }, indent=2))
           PY
-          (cd dist-release && find . -maxdepth 1 -type f | sort | sed 's|^\./||' | xargs sha256sum > metadata/SHA256SUMS.txt)
+          (
+            cd dist-release
+            : > metadata/SHA256SUMS.txt
+            while IFS= read -r -d '' f; do
+              sha256sum -- "${f#./}" >> metadata/SHA256SUMS.txt
+            done < <(LC_ALL=C find . -maxdepth 1 -type f -print0 | LC_ALL=C sort -z)
+            if [ -s metadata/SHA256SUMS.txt ]; then
+              sha256sum -c metadata/SHA256SUMS.txt
+            else
+              echo "::error::Tidak ada file paket Android untuk dihitung checksum."
+              exit 1
+            fi
+          )
 
           printf '{\n  "android-apk": "success"\n}\n' > dist-release/status/build-status-android.json
 
