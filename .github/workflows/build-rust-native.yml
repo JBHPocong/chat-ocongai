@@ -243,16 +243,72 @@ jobs:
           }
 
           const desktopPkg = JSON.parse(fs.readFileSync('desktop/package.json', 'utf8'));
-          const extra = desktopPkg?.build?.extraResources || [];
-          const hasRustResource = extra.some((e) => e && e.from === 'build-resources/rust' && e.to === 'rust');
-          if (!hasRustResource) {
-            throw new Error('desktop/package.json harus menyertakan build-resources/rust -> rust di extraResources.');
+          const desktopAllDeps = { ...(desktopPkg.dependencies || {}), ...(desktopPkg.devDependencies || {}) };
+          for (const legacyDep of ['electron', 'electron-builder', 'electron-updater', 'node-pty']) {
+            if (legacyDep in desktopAllDeps) {
+              throw new Error(`Dependency Electron legacy masih ada di desktop/package.json: ${legacyDep}`);
+            }
           }
-          if (!desktopPkg?.dependencies?.['node-pty']) {
-            throw new Error('desktop/package.json wajib mempertahankan fallback node-pty.');
+          if (!('@tauri-apps/cli' in desktopAllDeps)) {
+            throw new Error('desktop/package.json wajib menyertakan @tauri-apps/cli pada devDependencies.');
           }
-          if (!fs.existsSync('desktop/src/rust-core-bridge.cjs')) {
-            throw new Error('desktop/src/rust-core-bridge.cjs tidak ditemukan.');
+          if (desktopPkg.main !== undefined || desktopPkg.build !== undefined) {
+            throw new Error('desktop/package.json tidak boleh mempertahankan field Electron main/build.');
+          }
+
+          const tauriCargoPath = 'desktop/src-tauri/Cargo.toml';
+          if (!fs.existsSync(tauriCargoPath)) {
+            throw new Error('desktop/src-tauri/Cargo.toml tidak ditemukan.');
+          }
+          const tauriCargo = fs.readFileSync(tauriCargoPath, 'utf8');
+          const desktopLinkedCrates = requiredCrates.filter((rel) => rel !== 'crates/ocong-cli');
+          for (const rel of desktopLinkedCrates) {
+            if (!tauriCargo.includes(`../../rust/${rel}`)) {
+              throw new Error(`desktop/src-tauri/Cargo.toml wajib menautkan crate in-process: ../../rust/${rel}`);
+            }
+          }
+          if (!/onnx\s*=\s*\[\s*"ocong-tts\/onnx"\s*,\s*"ocong-platform\/onnx"\s*\]/.test(tauriCargo)) {
+            throw new Error('desktop/src-tauri/Cargo.toml wajib mendefinisikan feature onnx = ["ocong-tts/onnx", "ocong-platform/onnx"].');
+          }
+
+          const tauriConfPath = 'desktop/src-tauri/tauri.conf.json';
+          if (!fs.existsSync(tauriConfPath)) {
+            throw new Error('desktop/src-tauri/tauri.conf.json tidak ditemukan.');
+          }
+          const tauriConf = JSON.parse(fs.readFileSync(tauriConfPath, 'utf8'));
+          if (tauriConf.identifier !== 'com.chatocong.desktop') {
+            throw new Error(`tauri.conf.json identifier tidak sesuai: ${tauriConf.identifier}`);
+          }
+          if (tauriConf.build?.frontendDist !== '../build-resources/frontend') {
+            throw new Error(`tauri.conf.json build.frontendDist harus '../build-resources/frontend' (aktual: ${tauriConf.build?.frontendDist}).`);
+          }
+          if (!String(tauriConf.build?.beforeBuildCommand || '').includes('prepare-resources.cjs')) {
+            throw new Error('tauri.conf.json build.beforeBuildCommand wajib menjalankan scripts/prepare-resources.cjs.');
+          }
+          const tauriResources = tauriConf.bundle?.resources;
+          if (!tauriResources || typeof tauriResources !== 'object' || Array.isArray(tauriResources) || tauriResources['../build-resources/runtime/'] !== 'lib/') {
+            throw new Error("tauri.conf.json wajib memetakan bundle.resources['../build-resources/runtime/'] = 'lib/' untuk ONNX Runtime Tauri 2.");
+          }
+          const tauriTargets = Array.isArray(tauriConf.bundle?.targets) ? tauriConf.bundle.targets : [];
+          for (const target of ['nsis', 'msi', 'appimage', 'deb', 'rpm']) {
+            if (!tauriTargets.includes(target)) {
+              throw new Error(`tauri.conf.json bundle.targets wajib menyertakan '${target}'.`);
+            }
+          }
+          if (!fs.existsSync('desktop/src-tauri/capabilities/default.json')) {
+            throw new Error('desktop/src-tauri/capabilities/default.json tidak ditemukan.');
+          }
+          const tauriLibPath = 'desktop/src-tauri/src/lib.rs';
+          const tauriLibSrc = fs.existsSync(tauriLibPath) ? fs.readFileSync(tauriLibPath, 'utf8') : '';
+          if (!tauriLibSrc.includes('tauri::generate_handler![') || !tauriLibSrc.includes('resource_dir()')) {
+            throw new Error('desktop/src-tauri/src/lib.rs wajib memiliki tauri::generate_handler![] dan resolusi resource_dir() untuk ONNX Runtime.');
+          }
+          const prepareResPath = 'desktop/scripts/prepare-resources.cjs';
+          if (!fs.existsSync(prepareResPath) || !fs.readFileSync(prepareResPath, 'utf8').includes('validateOnnxRuntimeBundle')) {
+            throw new Error('desktop/scripts/prepare-resources.cjs wajib menyediakan validateOnnxRuntimeBundle untuk Tauri 2.');
+          }
+          if (!fs.existsSync('web/chat-ocong/frontend/tauri-bridge.js')) {
+            throw new Error('web/chat-ocong/frontend/tauri-bridge.js tidak ditemukan.');
           }
 
           const gradle = fs.readFileSync('apk/app/build.gradle.kts', 'utf8');
@@ -403,26 +459,322 @@ jobs:
             cargo build --release --target x86_64-unknown-linux-gnu -p ocong-supertonic-cli -p ocong-platform
           fi
 
+      - name: Resolve Linux ONNX Runtime Cache Key
+        id: ort_linux_cache
+        if: needs.prepare-source.outputs.enable_onnx_feature == 'true'
+        env:
+          ORT_VER: ${{ needs.prepare-source.outputs.ort_version }}
+        run: |
+          CACHE_DIR="${RUNNER_TEMP}/ort-cache/linux-x64-${ORT_VER}"
+          mkdir -p "$CACHE_DIR"
+          if [ "${ORT_VER}" = "1.32.0" ]; then
+            CHECKSUM_KEY="sha256-bb169b7e37473173"
+          else
+            CHECKSUM_KEY="dynamic"
+          fi
+          {
+            echo "cache_dir=${CACHE_DIR}"
+            echo "checksum_key=${CHECKSUM_KEY}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Cache Linux ONNX Runtime Archive
+        if: needs.prepare-source.outputs.enable_onnx_feature == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.ort_linux_cache.outputs.cache_dir }}
+          key: ort-linux-x64-${{ needs.prepare-source.outputs.ort_version }}-${{ steps.ort_linux_cache.outputs.checksum_key }}
+          restore-keys: |
+            ort-linux-x64-${{ needs.prepare-source.outputs.ort_version }}-
+
       - name: Stage Linux x64 Artifact, ONNX Runtime & Checksums
         env:
           ENABLE_ONNX: ${{ needs.prepare-source.outputs.enable_onnx_feature }}
           ORT_VER: ${{ needs.prepare-source.outputs.ort_version }}
+          ORT_CACHE_DIR: ${{ steps.ort_linux_cache.outputs.cache_dir }}
+          GITHUB_TOKEN: ${{ github.token }}
           SOURCE_SHA: ${{ needs.prepare-source.outputs.source_sha }}
           SOURCE_REF: ${{ needs.prepare-source.outputs.source_ref }}
         run: |
+          set -euo pipefail
           rm -rf dist-release
           mkdir -p dist-release/lib
           cp rust/target/x86_64-unknown-linux-gnu/release/ocong-supertonic-cli dist-release/
           cp rust/target/x86_64-unknown-linux-gnu/release/libocong_platform.so dist-release/
           chmod 755 dist-release/ocong-supertonic-cli
 
+          ORT_META_JSON="$(mktemp "${RUNNER_TEMP}/ort-linux-meta-XXXXXX.json")"
+          trap 'rm -f "$ORT_META_JSON"' EXIT
+          echo '{}' > "$ORT_META_JSON"
+
           if [ "${ENABLE_ONNX}" = "true" ]; then
-            curl -sSL -f -o /tmp/ort.tgz "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VER}/onnxruntime-linux-x64-${ORT_VER}.tgz"
-            tar -xzf /tmp/ort.tgz -C /tmp
-            # Dereference symlink so libonnxruntime.so is always a real regular file across AppImage/DEB/RPM.
-            cp -L "/tmp/onnxruntime-linux-x64-${ORT_VER}/lib/libonnxruntime.so" dist-release/lib/libonnxruntime.so
-            rm -rf /tmp/ort.tgz "/tmp/onnxruntime-linux-x64-${ORT_VER}"
-            test -f dist-release/lib/libonnxruntime.so && test -s dist-release/lib/libonnxruntime.so
+            export ORT_META_JSON
+            python3 - <<'PY'
+          import datetime
+          import email.utils
+          import hashlib
+          import json
+          import os
+          import random
+          import shutil
+          import socket
+          import struct
+          import sys
+          import tarfile
+          import tempfile
+          import time
+          import urllib.error
+          import urllib.request
+
+          PINNED = {
+              "1.32.0": {
+                  "sha256": "bb169b7e374731730d2ae406fb39de7be4b315f413a9132efe896261c31bb503",
+                  "size": 13425244,
+              }
+          }
+          RETRYABLE_CODES = {408, 425, 429, 500, 502, 503, 504}
+          MIN_SO_BYTES = 1024 * 1024
+          MAX_RETRY_AFTER = 120.0
+          BASE_DELAY = 2.0
+          MAX_DELAY = 30.0
+          MAX_ATTEMPTS = 4
+          USER_AGENT = "chat-ocongai-ci/1.0 (+https://github.com/JBHPocong/chat-ocongai)"
+
+          ver = os.environ["ORT_VER"]
+          cache_dir = os.environ.get("ORT_CACHE_DIR") or os.path.join(tempfile.gettempdir(), f"ort-linux-x64-{ver}")
+          os.makedirs(cache_dir, exist_ok=True)
+          asset_name = f"onnxruntime-linux-x64-{ver}.tgz"
+          archive_path = os.path.join(cache_dir, asset_name)
+          out_so = os.path.join("dist-release", "lib", "libonnxruntime.so")
+          meta_out = os.environ["ORT_META_JSON"]
+          gh_token = os.environ.get("GITHUB_TOKEN", "").strip()
+          urls = [f"https://github.com/microsoft/onnxruntime/releases/download/v{ver}/{asset_name}"]
+
+          def log(msg):
+              print(f"[ort-linux] {msg}", flush=True)
+
+          def parse_retry_after(value):
+              if not value:
+                  return None
+              raw = value.strip()
+              try:
+                  return max(1.0, min(MAX_RETRY_AFTER, float(raw)))
+              except ValueError:
+                  pass
+              try:
+                  dt = email.utils.parsedate_to_datetime(raw)
+                  if dt.tzinfo is None:
+                      dt = dt.replace(tzinfo=datetime.timezone.utc)
+                  delta = (dt - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
+                  return max(1.0, min(MAX_RETRY_AFTER, delta))
+              except Exception:
+                  return None
+
+          def compute_delay(attempt, retry_after_hdr=None):
+              ra = parse_retry_after(retry_after_hdr)
+              exp = min(MAX_DELAY, BASE_DELAY * (2 ** max(0, attempt - 1)))
+              delay = max(ra, exp) if ra is not None else exp
+              return min(MAX_RETRY_AFTER, delay + random.uniform(0.0, 0.5))
+
+          def sha256_file(path):
+              h = hashlib.sha256()
+              with open(path, "rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      h.update(chunk)
+              return h.hexdigest().lower()
+
+          def fetch_json_with_retry(url, headers):
+              last_err = None
+              for attempt in range(1, MAX_ATTEMPTS + 1):
+                  req = urllib.request.Request(url, headers=headers)
+                  try:
+                      with urllib.request.urlopen(req, timeout=30) as resp:
+                          if resp.status != 200:
+                              raise RuntimeError(f"HTTP {resp.status} for {url}")
+                          return json.loads(resp.read().decode("utf-8"))
+                  except urllib.error.HTTPError as e:
+                      last_err = e
+                      ra = e.headers.get("Retry-After") if e.headers else None
+                      if e.code in RETRYABLE_CODES and attempt < MAX_ATTEMPTS:
+                          wait = compute_delay(attempt, ra)
+                          log(f"Metadata HTTP {e.code} (Retry-After={ra!r}) attempt {attempt}/{MAX_ATTEMPTS} on {url}; sleeping {wait:.1f}s")
+                          time.sleep(wait)
+                          continue
+                      raise RuntimeError(f"Metadata HTTP {e.code} on {url}: {e.reason}") from e
+                  except (urllib.error.URLError, socket.timeout, TimeoutError, OSError) as e:
+                      last_err = e
+                      if attempt < MAX_ATTEMPTS:
+                          wait = compute_delay(attempt)
+                          log(f"Metadata network error attempt {attempt}/{MAX_ATTEMPTS} on {url}: {e}; sleeping {wait:.1f}s")
+                          time.sleep(wait)
+                          continue
+                      raise RuntimeError(f"Metadata download failed on {url}: {e}") from e
+              raise RuntimeError(f"Metadata download exhausted retries on {url}: {last_err}")
+
+          def resolve_expected():
+              if ver in PINNED:
+                  return PINNED[ver]["sha256"], PINNED[ver]["size"]
+              api_url = f"https://api.github.com/repos/microsoft/onnxruntime/releases/tags/v{ver}"
+              headers = {"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"}
+              if gh_token:
+                  headers["Authorization"] = f"Bearer {gh_token}"
+              data = fetch_json_with_retry(api_url, headers)
+              for asset in data.get("assets", []):
+                  if asset.get("name") == asset_name:
+                      digest = str(asset.get("digest") or "").strip().lower()
+                      sha256 = digest.split(":", 1)[1] if digest.startswith("sha256:") else None
+                      if not sha256 or len(sha256) != 64:
+                          raise RuntimeError(f"GitHub release asset {asset_name} missing sha256 digest.")
+                      size = asset.get("size")
+                      return sha256, int(size) if isinstance(size, int) and size > 0 else None
+              raise RuntimeError(f"Asset {asset_name} not found in GitHub release v{ver}.")
+
+          def download_with_retry(url, dest_path):
+              part_path = f"{dest_path}.part"
+              last_err = None
+              for attempt in range(1, MAX_ATTEMPTS + 1):
+                  if os.path.exists(part_path):
+                      os.remove(part_path)
+                  req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+                  try:
+                      with urllib.request.urlopen(req, timeout=180) as resp:
+                          if resp.status != 200:
+                              raise RuntimeError(f"Unexpected HTTP {resp.status} for {url}")
+                          cl = resp.headers.get("Content-Length")
+                          expected_len = int(cl) if cl and cl.isdigit() else None
+                          written = 0
+                          with open(part_path, "wb") as out:
+                              while True:
+                                  chunk = resp.read(1024 * 1024)
+                                  if not chunk:
+                                      break
+                                  out.write(chunk)
+                                  written += len(chunk)
+                          if written == 0:
+                              raise RuntimeError(f"Downloaded empty file from {url}")
+                          if expected_len is not None and written != expected_len:
+                              raise RuntimeError(f"Truncated download from {url}: got {written}, expected {expected_len}")
+                          return part_path
+                  except urllib.error.HTTPError as e:
+                      last_err = e
+                      ra = e.headers.get("Retry-After") if e.headers else None
+                      if os.path.exists(part_path):
+                          os.remove(part_path)
+                      if e.code in RETRYABLE_CODES and attempt < MAX_ATTEMPTS:
+                          wait = compute_delay(attempt, ra)
+                          log(f"HTTP {e.code} (Retry-After={ra!r}) attempt {attempt}/{MAX_ATTEMPTS} for {url}; sleeping {wait:.1f}s")
+                          time.sleep(wait)
+                          continue
+                      raise RuntimeError(f"HTTP {e.code} downloading {url}: {e.reason}") from e
+                  except Exception as e:
+                      last_err = e
+                      if os.path.exists(part_path):
+                          os.remove(part_path)
+                      if attempt < MAX_ATTEMPTS:
+                          wait = compute_delay(attempt)
+                          log(f"Transient error attempt {attempt}/{MAX_ATTEMPTS} for {url}: {e}; sleeping {wait:.1f}s")
+                          time.sleep(wait)
+                          continue
+                      raise RuntimeError(f"Failed downloading {url}: {e}") from e
+              raise RuntimeError(f"Exhausted retries for {url}: {last_err}")
+
+          def verify_elf64_x64(path):
+              size = os.path.getsize(path)
+              if size < MIN_SO_BYTES:
+                  raise RuntimeError(f"{path} too small ({size} bytes < {MIN_SO_BYTES})")
+              with open(path, "rb") as f:
+                  hdr = f.read(20)
+              if len(hdr) < 20 or hdr[:4] != b"\x7fELF":
+                  raise RuntimeError(f"{path} is not a valid ELF binary")
+              elf_class = hdr[4]
+              e_machine = struct.unpack_from("<H", hdr, 18)[0]
+              if elf_class != 2 or e_machine != 62:
+                  raise RuntimeError(f"{path} unexpected ELF class={elf_class} e_machine={e_machine} (expected ELF64 EM_X86_64=62)")
+
+          def validate_and_extract(tgz_path, expected_sha256, expected_size, extract_out):
+              if not os.path.isfile(tgz_path):
+                  raise RuntimeError(f"Archive missing: {tgz_path}")
+              actual_size = os.path.getsize(tgz_path)
+              if actual_size <= 0:
+                  raise RuntimeError(f"Archive is empty (0 bytes): {tgz_path}")
+              if expected_size is not None and actual_size != expected_size:
+                  raise RuntimeError(f"Archive size mismatch: actual={actual_size} expected={expected_size}")
+              actual_sha256 = sha256_file(tgz_path)
+              if actual_sha256 != expected_sha256:
+                  raise RuntimeError(f"Archive SHA-256 mismatch: actual={actual_sha256} expected={expected_sha256}")
+
+              target_prefix = f"onnxruntime-linux-x64-{ver}/lib/"
+              target_entry = target_prefix + "libonnxruntime.so"
+              with tarfile.open(tgz_path, "r:gz") as tf:
+                  members = {m.name.lstrip("./"): m for m in tf.getmembers()}
+                  if target_entry not in members:
+                      raise RuntimeError(f"Missing {target_entry} inside {tgz_path}")
+                  seen = set()
+                  m = members[target_entry]
+                  # Resolve internal relative symlinks safely inside the same archive lib/ directory.
+                  while m.issym() or m.islnk():
+                      link = m.linkname
+                      if m.name in seen:
+                          raise RuntimeError(f"Symlink loop resolving {target_entry}")
+                      seen.add(m.name)
+                      if os.path.isabs(link) or ".." in link.split("/"):
+                          raise RuntimeError(f"Unsafe symlink target in archive: {link}")
+                      resolved = os.path.normpath(os.path.join(os.path.dirname(m.name.lstrip("./")), link)).replace("\\", "/")
+                      if resolved not in members:
+                          raise RuntimeError(f"Dangling symlink target in archive: {resolved}")
+                      m = members[resolved]
+                  if not m.isfile():
+                      raise RuntimeError(f"Resolved {target_entry} is not a regular file")
+                  if extract_out:
+                      tmp_out = f"{extract_out}.tmp"
+                      with tf.extractfile(m) as src, open(tmp_out, "wb") as dst:
+                          shutil.copyfileobj(src, dst)
+                      verify_elf64_x64(tmp_out)
+                      if os.path.getsize(tmp_out) != m.size:
+                          os.remove(tmp_out)
+                          raise RuntimeError(f"Extracted size mismatch for {extract_out}")
+                      os.replace(tmp_out, extract_out)
+              return actual_sha256, actual_size
+
+          expected_sha256, expected_size = resolve_expected()
+          used_source = None
+
+          if os.path.exists(archive_path):
+              try:
+                  sha, sz = validate_and_extract(archive_path, expected_sha256, expected_size, out_so)
+                  used_source = "cache"
+                  log(f"Reused verified cached archive {archive_path} ({sz} bytes, sha256={sha})")
+              except Exception as e:
+                  log(f"Cached archive invalid ({e}); purging and re-downloading.")
+                  os.remove(archive_path)
+
+          if used_source is None:
+              errors = []
+              for url in urls:
+                  part = None
+                  try:
+                      part = download_with_retry(url, archive_path)
+                      sha, sz = validate_and_extract(part, expected_sha256, expected_size, out_so)
+                      os.replace(part, archive_path)
+                      used_source = url
+                      log(f"Downloaded & verified {url} ({sz} bytes, sha256={sha})")
+                      break
+                  except Exception as e:
+                      if part and os.path.exists(part):
+                          os.remove(part)
+                      errors.append(f"{url}: {e}")
+                      log(f"Endpoint failed: {url} -> {e}")
+              if used_source is None:
+                  raise RuntimeError("All Linux ONNX Runtime endpoints failed:\n" + "\n".join(errors))
+
+          if not os.path.isfile(out_so) or os.path.islink(out_so):
+              raise RuntimeError("dist-release/lib/libonnxruntime.so must be a regular non-symlink file")
+          verify_elf64_x64(out_so)
+          with open(meta_out, "w", encoding="utf-8") as mf:
+              json.dump({
+                  "ortArchiveSha256": expected_sha256,
+                  "ortDownloadSource": used_source,
+              }, mf)
+          PY
           fi
 
           file dist-release/ocong-supertonic-cli dist-release/libocong_platform.so dist-release/lib/libonnxruntime.so 2>/dev/null || true
@@ -432,7 +784,12 @@ jobs:
 
           python3 - <<'PY' > dist-release/build-metadata.json
           import json, os
-          print(json.dumps({
+          extra = {}
+          meta_path = os.environ.get("ORT_META_JSON", "")
+          if meta_path and os.path.exists(meta_path):
+              with open(meta_path, "r", encoding="utf-8") as f:
+                  extra = json.load(f)
+          out = {
               "platform": "linux-x64",
               "target": "x86_64-unknown-linux-gnu",
               "sourceRepo": os.environ["SOURCE_REPO"],
@@ -441,7 +798,10 @@ jobs:
               "supertonicRepo": os.environ["SUPERTONIC3_REPO"],
               "onnxFeatureEnabled": os.environ["ENABLE_ONNX"] == "true",
               "ortVersion": os.environ["ORT_VER"] if os.environ["ENABLE_ONNX"] == "true" else None,
-          }, indent=2))
+          }
+          if out["onnxFeatureEnabled"]:
+              out.update(extra)
+          print(json.dumps(out, indent=2))
           PY
 
           (cd dist-release && find . -type f ! -name 'SHA256SUMS.txt' | sort | xargs sha256sum > SHA256SUMS.txt)
@@ -518,32 +878,275 @@ jobs:
           }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Resolve Windows ONNX Runtime Cache Key
+        id: ort_win_cache
+        if: needs.prepare-source.outputs.enable_onnx_feature == 'true'
+        shell: pwsh
+        env:
+          ORT_VER: ${{ needs.prepare-source.outputs.ort_version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cacheDir = Join-Path $env:RUNNER_TEMP "ort-cache\win-x64-$($env:ORT_VER)"
+          New-Item -ItemType Directory -Force -Path $cacheDir | Out-Null
+          $checksumKey = if ($env:ORT_VER -eq "1.32.0") { "sha256-aaa1d04fcf86bd31" } else { "dynamic" }
+          "cache_dir=$cacheDir" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "checksum_key=$checksumKey" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Cache Windows ONNX Runtime Archive
+        if: needs.prepare-source.outputs.enable_onnx_feature == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.ort_win_cache.outputs.cache_dir }}
+          key: ort-win-x64-${{ needs.prepare-source.outputs.ort_version }}-${{ steps.ort_win_cache.outputs.checksum_key }}
+          restore-keys: |
+            ort-win-x64-${{ needs.prepare-source.outputs.ort_version }}-
+
       - name: Stage Windows x64 Artifact, ONNX Runtime & Checksums
         shell: pwsh
         env:
           ENABLE_ONNX: ${{ needs.prepare-source.outputs.enable_onnx_feature }}
           ORT_VER: ${{ needs.prepare-source.outputs.ort_version }}
+          ORT_CACHE_DIR: ${{ steps.ort_win_cache.outputs.cache_dir }}
+          GITHUB_TOKEN: ${{ github.token }}
           SOURCE_SHA: ${{ needs.prepare-source.outputs.source_sha }}
           SOURCE_REF: ${{ needs.prepare-source.outputs.source_ref }}
         run: |
           $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
           if (Test-Path "dist-release") { Remove-Item -Recurse -Force "dist-release" }
           New-Item -ItemType Directory -Force -Path "dist-release" | Out-Null
           Copy-Item "rust\target\x86_64-pc-windows-msvc\release\ocong-supertonic-cli.exe" "dist-release\"
           Copy-Item "rust\target\x86_64-pc-windows-msvc\release\ocong_platform.dll" "dist-release\"
 
+          $ortArchiveSha256 = $null
+          $ortDownloadSource = $null
+
           if ($env:ENABLE_ONNX -eq "true") {
             $ver = $env:ORT_VER
-            $zip = Join-Path $env:RUNNER_TEMP "ort-win-x64-$ver.zip"
-            $extractDir = Join-Path $env:RUNNER_TEMP "ort-win-$ver"
-            Invoke-WebRequest -Uri "https://github.com/microsoft/onnxruntime/releases/download/v$ver/onnxruntime-win-x64-$ver.zip" -OutFile $zip
-            if (Test-Path $extractDir) { Remove-Item -Recurse -Force $extractDir }
-            Expand-Archive -Path $zip -DestinationPath $extractDir -Force
-            Copy-Item (Join-Path $extractDir "onnxruntime-win-x64-$ver\lib\onnxruntime.dll") "dist-release\"
-            Remove-Item -Force $zip -ErrorAction SilentlyContinue
-            Remove-Item -Recurse -Force $extractDir -ErrorAction SilentlyContinue
-            if (-not (Test-Path "dist-release\onnxruntime.dll" -PathType Leaf) -or (Get-Item "dist-release\onnxruntime.dll").Length -eq 0) {
-              throw "onnxruntime.dll tidak ditemukan atau kosong di dist-release."
+            $cacheDir = if ($env:ORT_CACHE_DIR) { $env:ORT_CACHE_DIR } else { Join-Path $env:RUNNER_TEMP "ort-cache\win-x64-$ver" }
+            New-Item -ItemType Directory -Force -Path $cacheDir | Out-Null
+            $assetName = "onnxruntime-win-x64-$ver.zip"
+            $zip = Join-Path $cacheDir $assetName
+            $dllOut = Join-Path (Get-Location) "dist-release\onnxruntime.dll"
+            $retryableCodes = @(408, 425, 429, 500, 502, 503, 504)
+            $maxAttempts = 4
+            $minDllBytes = 1024 * 1024
+            $pinned = @{
+              "1.32.0" = @{
+                sha256 = "aaa1d04fcf86bd31e84b90bc0cbde80e632bd0720dcc5d8ba05c4fe45c09d127"
+                size   = 96945131
+              }
+            }
+
+            $handler = [System.Net.Http.HttpClientHandler]::new()
+            $handler.AllowAutoRedirect = $true
+            $http = [System.Net.Http.HttpClient]::new($handler)
+            $http.Timeout = [TimeSpan]::FromSeconds(240)
+            $http.DefaultRequestHeaders.UserAgent.ParseAdd("chat-ocongai-ci/1.0 (+https://github.com/JBHPocong/chat-ocongai)")
+
+            function Get-RetryDelaySeconds([int]$Attempt, $RetryAfterHeader) {
+              $exp = [Math]::Min(30.0, 2.0 * [Math]::Pow(2, [Math]::Max(0, $Attempt - 1)))
+              $ra = $null
+              if ($null -ne $RetryAfterHeader) {
+                if ($null -ne $RetryAfterHeader.Delta) {
+                  $ra = [double]$RetryAfterHeader.Delta.TotalSeconds
+                } elseif ($null -ne $RetryAfterHeader.Date) {
+                  $ra = [double](($RetryAfterHeader.Date - [DateTimeOffset]::UtcNow).TotalSeconds)
+                }
+              }
+              $delay = if ($null -ne $ra) { [Math]::Max($ra, $exp) } else { $exp }
+              $jitter = (Get-Random -Minimum 0 -Maximum 500) / 1000.0
+              return [Math]::Min(120.0, [Math]::Max(1.0, $delay + $jitter))
+            }
+
+            function Get-ExpectedOrtWinMetadata {
+              if ($pinned.ContainsKey($ver)) {
+                return $pinned[$ver]
+              }
+              $apiUrl = "https://api.github.com/repos/microsoft/onnxruntime/releases/tags/v$ver"
+              for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+                $req = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get, $apiUrl)
+                $req.Headers.Accept.ParseAdd("application/vnd.github+json")
+                if ($env:GITHUB_TOKEN) {
+                  $req.Headers.Authorization = [System.Net.Http.Headers.AuthenticationHeaderValue]::new("Bearer", $env:GITHUB_TOKEN)
+                }
+                try {
+                  $resp = $http.SendAsync($req).GetAwaiter().GetResult()
+                  $status = [int]$resp.StatusCode
+                  if ($status -ne 200) {
+                    if (($retryableCodes -contains $status) -and ($attempt -lt $maxAttempts)) {
+                      $wait = Get-RetryDelaySeconds -Attempt $attempt -RetryAfterHeader $resp.Headers.RetryAfter
+                      Write-Host "[ort-win] Metadata HTTP $status attempt $attempt/$maxAttempts; sleeping $([Math]::Round($wait,1))s"
+                      $resp.Dispose()
+                      Start-Sleep -Milliseconds ([int]($wait * 1000))
+                      continue
+                    }
+                    $resp.Dispose()
+                    throw "GitHub Release metadata HTTP $status for $apiUrl"
+                  }
+                  $jsonText = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+                  $resp.Dispose()
+                  $parsed = $jsonText | ConvertFrom-Json
+                  $asset = $parsed.assets | Where-Object { $_.name -eq $assetName } | Select-Object -First 1
+                  if (-not $asset) { throw "Asset $assetName tidak ditemukan di GitHub release v$ver." }
+                  $digest = [string]$asset.digest
+                  if (-not $digest.StartsWith("sha256:")) { throw "Digest sha256 tidak tersedia untuk $assetName." }
+                  return @{
+                    sha256 = $digest.Substring(7).ToLowerInvariant()
+                    size   = if ($asset.size -gt 0) { [long]$asset.size } else { $null }
+                  }
+                } catch {
+                  if ($attempt -lt $maxAttempts -and $_.Exception.Message -notmatch "tidak ditemukan|Digest sha256|HTTP 404") {
+                    $wait = Get-RetryDelaySeconds -Attempt $attempt -RetryAfterHeader $null
+                    Write-Host "[ort-win] Metadata error attempt $attempt/$maxAttempts ($($_.Exception.Message)); sleeping $([Math]::Round($wait,1))s"
+                    Start-Sleep -Milliseconds ([int]($wait * 1000))
+                    continue
+                  }
+                  throw
+                } finally {
+                  $req.Dispose()
+                }
+              }
+            }
+
+            function Test-PeX64Dll([string]$Path) {
+              $item = Get-Item -Path $Path -ErrorAction Stop
+              if ($item.Length -lt $minDllBytes) {
+                throw "$Path terlalu kecil ($($item.Length) bytes < $minDllBytes)"
+              }
+              $bytes = [System.IO.File]::ReadAllBytes($Path)
+              if ($bytes.Length -lt 64 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) {
+                throw "$Path bukan file PE/MZ yang valid."
+              }
+              $peOff = [BitConverter]::ToInt32($bytes, 0x3C)
+              if ($peOff -lt 0 -or ($peOff + 6) -gt $bytes.Length) {
+                throw "$Path memiliki header PE tidak valid."
+              }
+              if ($bytes[$peOff] -ne 0x50 -or $bytes[$peOff + 1] -ne 0x45 -or $bytes[$peOff + 2] -ne 0 -or $bytes[$peOff + 3] -ne 0) {
+                throw "$Path kehilangan signature PE."
+              }
+              $machine = [BitConverter]::ToUInt16($bytes, $peOff + 4)
+              if ($machine -ne 0x8664) {
+                throw "$Path arsitektur PE tidak cocok (machine=0x$($machine.ToString('X4')), expected=0x8664)."
+              }
+            }
+
+            function Confirm-AndExtractOrtZip([string]$ZipPath, [hashtable]$Expected, [string]$OutDllPath) {
+              if (-not (Test-Path $ZipPath -PathType Leaf)) { throw "Zip tidak ditemukan: $ZipPath" }
+              $actualSize = (Get-Item $ZipPath).Length
+              if ($actualSize -le 0) { throw "Zip kosong (0 bytes): $ZipPath" }
+              if ($null -ne $Expected.size -and $actualSize -ne $Expected.size) {
+                throw "Ukuran zip tidak cocok: actual=$actualSize expected=$($Expected.size)"
+              }
+              $actualSha = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+              if ($actualSha -ne $Expected.sha256) {
+                throw "SHA-256 zip tidak cocok: actual=$actualSha expected=$($Expected.sha256)"
+              }
+              $entryPath = "onnxruntime-win-x64-$ver/lib/onnxruntime.dll"
+              $archive = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+              try {
+                $entry = $archive.Entries | Where-Object { ($_.FullName -replace '\\','/') -eq $entryPath } | Select-Object -First 1
+                if (-not $entry) { throw "Entry $entryPath tidak ditemukan di dalam $ZipPath" }
+                $tmpDll = "$OutDllPath.tmp"
+                if (Test-Path $tmpDll) { Remove-Item -Force $tmpDll }
+                [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $tmpDll, $true)
+                Test-PeX64Dll -Path $tmpDll
+                if ((Get-Item $tmpDll).Length -ne $entry.Length) {
+                  Remove-Item -Force $tmpDll -ErrorAction SilentlyContinue
+                  throw "Ukuran ekstrak onnxruntime.dll tidak cocok."
+                }
+                Move-Item -Force -Path $tmpDll -Destination $OutDllPath
+              } finally {
+                $archive.Dispose()
+              }
+              return $actualSha
+            }
+
+            function Invoke-OrtDownloadWithRetry([string]$Url, [string]$DestPath) {
+              $part = "$DestPath.part"
+              for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+                if (Test-Path $part) { Remove-Item -Force $part }
+                $req = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get, $Url)
+                $resp = $null
+                try {
+                  $resp = $http.SendAsync($req, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+                  $status = [int]$resp.StatusCode
+                  if ($status -ne 200) {
+                    $raHdr = $resp.Headers.RetryAfter
+                    if (($retryableCodes -contains $status) -and ($attempt -lt $maxAttempts)) {
+                      $wait = Get-RetryDelaySeconds -Attempt $attempt -RetryAfterHeader $raHdr
+                      Write-Host "[ort-win] HTTP $status attempt $attempt/$maxAttempts on $Url; sleeping $([Math]::Round($wait,1))s"
+                      Start-Sleep -Milliseconds ([int]($wait * 1000))
+                      continue
+                    }
+                    throw "HTTP $status downloading $Url"
+                  }
+                  $expectedLen = $resp.Content.Headers.ContentLength
+                  $srcStream = $resp.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+                  $dstStream = [System.IO.File]::Create($part)
+                  try {
+                    $srcStream.CopyTo($dstStream)
+                  } finally {
+                    $dstStream.Dispose()
+                    $srcStream.Dispose()
+                  }
+                  $written = (Get-Item $part).Length
+                  if ($written -eq 0) { throw "Downloaded empty file from $Url" }
+                  if ($null -ne $expectedLen -and $written -ne $expectedLen) {
+                    throw "Truncated download from ${Url}: got $written expected $expectedLen"
+                  }
+                  return $part
+                } catch {
+                  if (Test-Path $part) { Remove-Item -Force $part -ErrorAction SilentlyContinue }
+                  if ($attempt -lt $maxAttempts -and $_.Exception.Message -notmatch "^HTTP (40[0-79]|41[0-9]|42[0-46-8]|4[3-9][0-9]) ") {
+                    $wait = Get-RetryDelaySeconds -Attempt $attempt -RetryAfterHeader $null
+                    Write-Host "[ort-win] Download error attempt $attempt/$maxAttempts on ${Url}: $($_.Exception.Message); sleeping $([Math]::Round($wait,1))s"
+                    Start-Sleep -Milliseconds ([int]($wait * 1000))
+                    continue
+                  }
+                  throw
+                } finally {
+                  if ($null -ne $resp) { $resp.Dispose() }
+                  $req.Dispose()
+                }
+              }
+            }
+
+            try {
+              $expected = Get-ExpectedOrtWinMetadata
+              $ortArchiveSha256 = $expected.sha256
+
+              if (Test-Path $zip -PathType Leaf) {
+                try {
+                  $null = Confirm-AndExtractOrtZip -ZipPath $zip -Expected $expected -OutDllPath $dllOut
+                  $ortDownloadSource = "cache"
+                  Write-Host "[ort-win] Reused verified cached archive $zip (sha256=$($expected.sha256))"
+                } catch {
+                  Write-Host "[ort-win] Cached archive invalid ($($_.Exception.Message)); purging and re-downloading."
+                  Remove-Item -Force $zip -ErrorAction SilentlyContinue
+                }
+              }
+
+              if (-not $ortDownloadSource) {
+                $url = "https://github.com/microsoft/onnxruntime/releases/download/v$ver/$assetName"
+                $part = Invoke-OrtDownloadWithRetry -Url $url -DestPath $zip
+                try {
+                  $null = Confirm-AndExtractOrtZip -ZipPath $part -Expected $expected -OutDllPath $dllOut
+                  Move-Item -Force -Path $part -Destination $zip
+                  $ortDownloadSource = $url
+                  Write-Host "[ort-win] Downloaded & verified $url (sha256=$($expected.sha256))"
+                } catch {
+                  Remove-Item -Force $part -ErrorAction SilentlyContinue
+                  throw
+                }
+              }
+
+              if (-not (Test-Path $dllOut -PathType Leaf) -or (Get-Item $dllOut).Length -lt $minDllBytes) {
+                throw "onnxruntime.dll tidak ditemukan atau rusak di dist-release."
+              }
+            } finally {
+              $http.Dispose()
+              $handler.Dispose()
             }
           }
 
@@ -552,7 +1155,7 @@ jobs:
           & "dist-release\ocong-supertonic-cli.exe" --core-status
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          $meta = [ordered]@{
+          $metaObj = [ordered]@{
             platform = "windows-x64"
             target = "x86_64-pc-windows-msvc"
             sourceRepo = $env:SOURCE_REPO
@@ -561,7 +1164,12 @@ jobs:
             supertonicRepo = $env:SUPERTONIC3_REPO
             onnxFeatureEnabled = ($env:ENABLE_ONNX -eq "true")
             ortVersion = if ($env:ENABLE_ONNX -eq "true") { $env:ORT_VER } else { $null }
-          } | ConvertTo-Json -Depth 4
+          }
+          if ($env:ENABLE_ONNX -eq "true") {
+            $metaObj.ortArchiveSha256 = $ortArchiveSha256
+            $metaObj.ortDownloadSource = $ortDownloadSource
+          }
+          $meta = $metaObj | ConvertTo-Json -Depth 4
           Set-Content -Path "dist-release\build-metadata.json" -Value $meta -Encoding UTF8
 
           $checksumLines = Get-ChildItem -Path "dist-release" -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" } | Sort-Object Name | ForEach-Object {
@@ -644,33 +1252,369 @@ jobs:
           cargo ndk -t arm64-v8a -t armeabi-v7a -o ../apk/app/src/main/jniLibs \
             build --release -p ocong-platform --features "$FEATURES"
 
+      - name: Resolve Android ONNX Runtime Cache Key
+        id: ort_android_cache
+        if: needs.prepare-source.outputs.enable_onnx_feature == 'true'
+        env:
+          ORT_VER: ${{ needs.prepare-source.outputs.ort_version }}
+        run: |
+          CACHE_DIR="${RUNNER_TEMP}/ort-cache/android-${ORT_VER}"
+          mkdir -p "$CACHE_DIR"
+          if [ "${ORT_VER}" = "1.32.0" ]; then
+            CHECKSUM_KEY="sha256-8e8dbb412ed49396-sha1-e66a7eab2d1c"
+          else
+            CHECKSUM_KEY="dynamic"
+          fi
+          {
+            echo "cache_dir=${CACHE_DIR}"
+            echo "checksum_key=${CHECKSUM_KEY}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Cache Android ONNX Runtime AAR
+        if: needs.prepare-source.outputs.enable_onnx_feature == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.ort_android_cache.outputs.cache_dir }}
+          key: ort-android-${{ needs.prepare-source.outputs.ort_version }}-${{ steps.ort_android_cache.outputs.checksum_key }}
+          restore-keys: |
+            ort-android-${{ needs.prepare-source.outputs.ort_version }}-
+
       - name: Stage Android jniLibs, ONNX Runtime AAR .so & Checksums
         env:
           ENABLE_ONNX: ${{ needs.prepare-source.outputs.enable_onnx_feature }}
           ORT_VER: ${{ needs.prepare-source.outputs.ort_version }}
+          ORT_CACHE_DIR: ${{ steps.ort_android_cache.outputs.cache_dir }}
           SOURCE_SHA: ${{ needs.prepare-source.outputs.source_sha }}
           SOURCE_REF: ${{ needs.prepare-source.outputs.source_ref }}
         run: |
+          set -euo pipefail
           rm -rf dist-release
           mkdir -p dist-release/jniLibs/arm64-v8a dist-release/jniLibs/armeabi-v7a
           cp apk/app/src/main/jniLibs/arm64-v8a/libocong_platform.so dist-release/jniLibs/arm64-v8a/
           cp apk/app/src/main/jniLibs/armeabi-v7a/libocong_platform.so dist-release/jniLibs/armeabi-v7a/
 
+          ORT_META_JSON="$(mktemp "${RUNNER_TEMP}/ort-android-meta-XXXXXX.json")"
+          trap 'rm -f "$ORT_META_JSON"' EXIT
+          echo '{}' > "$ORT_META_JSON"
+
           if [ "${ENABLE_ONNX}" = "true" ]; then
-            AAR_PATH="/tmp/onnxruntime-android-${ORT_VER}.aar"
-            curl -sSL -f -o "$AAR_PATH" \
-              "https://repo1.maven.org/maven2/com/microsoft/onnxruntime/onnxruntime-android/${ORT_VER}/onnxruntime-android-${ORT_VER}.aar"
-            python3 - <<PY
+            export ORT_META_JSON
+            python3 - <<'PY'
+          import datetime
+          import email.utils
+          import hashlib
+          import json
+          import os
+          import random
+          import re
+          import shutil
+          import socket
+          import struct
+          import tempfile
+          import time
+          import urllib.error
+          import urllib.request
           import zipfile
-          aar = "${AAR_PATH}"
-          with zipfile.ZipFile(aar, "r") as z:
-              for abi in ("arm64-v8a", "armeabi-v7a"):
-                  member = f"jni/{abi}/libonnxruntime.so"
-                  out_path = f"dist-release/jniLibs/{abi}/libonnxruntime.so"
-                  with z.open(member) as src, open(out_path, "wb") as dst:
-                      dst.write(src.read())
+
+          PINNED = {
+              "1.32.0": {
+                  "sha1": "e66a7eab2d1ce3118eb0cfb75ef190c2f4a83024",
+                  "md5": "4852d2f34ad45df2638288460cd33de4",
+                  "sha256": "8e8dbb412ed4939675a157702f0c1e3621b436a645af7f7244536ac20bfad628",
+                  "size": 59335382,
+              }
+          }
+          MAVEN_REPOS = [
+              "https://repo.maven.apache.org/maven2",
+              "https://maven-central.storage-download.googleapis.com/maven2",
+              "https://repo1.maven.org/maven2",
+          ]
+          ABI_SPECS = {
+              "arm64-v8a": {"elf_class": 2, "e_machine": 183, "min_bytes": 1024 * 1024},
+              "armeabi-v7a": {"elf_class": 1, "e_machine": 40, "min_bytes": 1024 * 1024},
+          }
+          RETRYABLE_CODES = {408, 425, 429, 500, 502, 503, 504}
+          MAX_RETRY_AFTER = 120.0
+          BASE_DELAY = 2.0
+          MAX_DELAY = 30.0
+          MAX_ATTEMPTS_PER_MIRROR = 3
+          USER_AGENT = "chat-ocongai-ci/1.0 (+https://github.com/JBHPocong/chat-ocongai)"
+
+          ver = os.environ["ORT_VER"]
+          cache_dir = os.environ.get("ORT_CACHE_DIR") or os.path.join(tempfile.gettempdir(), f"ort-android-{ver}")
+          os.makedirs(cache_dir, exist_ok=True)
+          aar_name = f"onnxruntime-android-{ver}.aar"
+          rel_path = f"com/microsoft/onnxruntime/onnxruntime-android/{ver}/{aar_name}"
+          aar_path = os.path.join(cache_dir, aar_name)
+          meta_out = os.environ["ORT_META_JSON"]
+
+          # Optional override hook for automated tests (comma-separated Maven base URLs)
+          override_repos = os.environ.get("ORT_ANDROID_MIRRORS", "").strip()
+          repos = [u.rstrip("/") for u in override_repos.split(",") if u.strip()] if override_repos else MAVEN_REPOS
+
+          def log(msg):
+              print(f"[ort-android] {msg}", flush=True)
+
+          def parse_retry_after(value):
+              if not value:
+                  return None
+              raw = value.strip()
+              try:
+                  return max(1.0, min(MAX_RETRY_AFTER, float(raw)))
+              except ValueError:
+                  pass
+              try:
+                  dt = email.utils.parsedate_to_datetime(raw)
+                  if dt.tzinfo is None:
+                      dt = dt.replace(tzinfo=datetime.timezone.utc)
+                  delta = (dt - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
+                  return max(1.0, min(MAX_RETRY_AFTER, delta))
+              except Exception:
+                  return None
+
+          def compute_delay(attempt, retry_after_hdr=None):
+              ra = parse_retry_after(retry_after_hdr)
+              exp = min(MAX_DELAY, BASE_DELAY * (2 ** max(0, attempt - 1)))
+              delay = max(ra, exp) if ra is not None else exp
+              return min(MAX_RETRY_AFTER, delay + random.uniform(0.0, 0.5))
+
+          def hash_file(path, algo):
+              h = hashlib.new(algo)
+              with open(path, "rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      h.update(chunk)
+              return h.hexdigest().lower()
+
+          def fetch_text_with_mirrors(suffix):
+              errors = []
+              for base in repos:
+                  url = f"{base}/{rel_path}{suffix}"
+                  for attempt in range(1, MAX_ATTEMPTS_PER_MIRROR + 1):
+                      req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+                      try:
+                          with urllib.request.urlopen(req, timeout=30) as resp:
+                              if resp.status != 200:
+                                  raise RuntimeError(f"HTTP {resp.status}")
+                              text = resp.read().decode("utf-8", errors="strict").strip().split()[0].lower()
+                              if not re.fullmatch(r"[0-9a-f]{32}|[0-9a-f]{40}|[0-9a-f]{64}", text):
+                                  raise RuntimeError(f"Invalid checksum format: {text!r}")
+                              return text
+                      except urllib.error.HTTPError as e:
+                          ra = e.headers.get("Retry-After") if e.headers else None
+                          errors.append(f"{url}: HTTP {e.code}")
+                          if e.code in RETRYABLE_CODES and attempt < MAX_ATTEMPTS_PER_MIRROR:
+                              wait = compute_delay(attempt, ra)
+                              log(f"Checksum HTTP {e.code} (Retry-After={ra!r}) attempt {attempt}/{MAX_ATTEMPTS_PER_MIRROR} on {url}; sleeping {wait:.1f}s")
+                              time.sleep(wait)
+                              continue
+                          log(f"Checksum mirror failed ({url}): HTTP {e.code}; switching mirror")
+                          break
+                      except (urllib.error.URLError, socket.timeout, TimeoutError, OSError, ValueError) as e:
+                          errors.append(f"{url}: {e}")
+                          if attempt < MAX_ATTEMPTS_PER_MIRROR:
+                              wait = compute_delay(attempt)
+                              log(f"Checksum transient error attempt {attempt}/{MAX_ATTEMPTS_PER_MIRROR} on {url}: {e}; sleeping {wait:.1f}s")
+                              time.sleep(wait)
+                              continue
+                          log(f"Checksum mirror failed ({url}): {e}; switching mirror")
+                          break
+              raise RuntimeError(f"Failed fetching checksum {suffix} from all mirrors:\n" + "\n".join(errors))
+
+          def resolve_expected():
+              if ver in PINNED and not override_repos:
+                  return dict(PINNED[ver])
+              if os.environ.get("ORT_ANDROID_EXPECTED_SHA1"):
+                  out = {"sha1": os.environ["ORT_ANDROID_EXPECTED_SHA1"].strip().lower()}
+                  if os.environ.get("ORT_ANDROID_EXPECTED_SHA256"):
+                      out["sha256"] = os.environ["ORT_ANDROID_EXPECTED_SHA256"].strip().lower()
+                  if os.environ.get("ORT_ANDROID_EXPECTED_SIZE"):
+                      out["size"] = int(os.environ["ORT_ANDROID_EXPECTED_SIZE"])
+                  return out
+              sha1 = fetch_text_with_mirrors(".sha1")
+              expected = {"sha1": sha1}
+              try:
+                  expected["md5"] = fetch_text_with_mirrors(".md5")
+              except Exception as e:
+                  log(f"Optional .md5 lookup skipped ({e}); .sha1 remains strictly enforced.")
+              return expected
+
+          def verify_elf(path, abi):
+              spec = ABI_SPECS[abi]
+              size = os.path.getsize(path)
+              if size < spec["min_bytes"]:
+                  raise RuntimeError(f"{abi} libonnxruntime.so too small ({size} bytes < {spec['min_bytes']})")
+              with open(path, "rb") as f:
+                  hdr = f.read(20)
+              if len(hdr) < 20 or hdr[:4] != b"\x7fELF":
+                  raise RuntimeError(f"{abi} libonnxruntime.so is not a valid ELF binary")
+              elf_class = hdr[4]
+              e_machine = struct.unpack_from("<H", hdr, 18)[0]
+              if elf_class != spec["elf_class"] or e_machine != spec["e_machine"]:
+                  raise RuntimeError(
+                      f"{abi} ELF mismatch: class={elf_class} e_machine={e_machine} "
+                      f"(expected class={spec['elf_class']} e_machine={spec['e_machine']})"
+                  )
+
+          def validate_and_extract_aar(path, expected, extract=True):
+              if not os.path.isfile(path):
+                  raise RuntimeError(f"AAR file missing: {path}")
+              actual_size = os.path.getsize(path)
+              if actual_size <= 0:
+                  raise RuntimeError("AAR file is empty (0 bytes)")
+              if expected.get("size") is not None and actual_size != expected["size"]:
+                  raise RuntimeError(f"AAR size mismatch: actual={actual_size} expected={expected['size']}")
+
+              actual_sha1 = hash_file(path, "sha1")
+              if expected.get("sha1") and actual_sha1 != expected["sha1"]:
+                  raise RuntimeError(f"AAR SHA-1 mismatch: actual={actual_sha1} expected={expected['sha1']}")
+
+              actual_sha256 = hash_file(path, "sha256")
+              if expected.get("sha256") and actual_sha256 != expected["sha256"]:
+                  raise RuntimeError(f"AAR SHA-256 mismatch: actual={actual_sha256} expected={expected['sha256']}")
+
+              if expected.get("md5"):
+                  actual_md5 = hash_file(path, "md5")
+                  if actual_md5 != expected["md5"]:
+                      raise RuntimeError(f"AAR MD5 mismatch: actual={actual_md5} expected={expected['md5']}")
+
+              if not zipfile.is_zipfile(path):
+                  raise RuntimeError(f"AAR is not a valid ZIP archive: {path}")
+
+              with zipfile.ZipFile(path, "r") as z:
+                  bad_member = z.testzip()
+                  if bad_member is not None:
+                      raise RuntimeError(f"Corrupt ZIP entry inside AAR: {bad_member}")
+                  names = set(z.namelist())
+                  for abi in ("arm64-v8a", "armeabi-v7a"):
+                      member = f"jni/{abi}/libonnxruntime.so"
+                      if member not in names:
+                          raise RuntimeError(f"Required native library missing in AAR: {member}")
+                      info = z.getinfo(member)
+                      if info.file_size < ABI_SPECS[abi]["min_bytes"]:
+                          raise RuntimeError(f"{member} too small inside AAR ({info.file_size} bytes)")
+                      if extract:
+                          out_dir = os.path.join("dist-release", "jniLibs", abi)
+                          os.makedirs(out_dir, exist_ok=True)
+                          out_path = os.path.join(out_dir, "libonnxruntime.so")
+                          tmp_path = f"{out_path}.tmp"
+                          entry_hasher = hashlib.sha256()
+                          with z.open(member) as src, open(tmp_path, "wb") as dst:
+                              for chunk in iter(lambda: src.read(1024 * 1024), b""):
+                                  dst.write(chunk)
+                                  entry_hasher.update(chunk)
+                          if os.path.getsize(tmp_path) != info.file_size:
+                              os.remove(tmp_path)
+                              raise RuntimeError(f"Extracted size mismatch for {out_path}")
+                          try:
+                              verify_elf(tmp_path, abi)
+                          except Exception:
+                              os.remove(tmp_path)
+                              raise
+                          os.replace(tmp_path, out_path)
+                          if hash_file(out_path, "sha256") != entry_hasher.hexdigest():
+                              raise RuntimeError(f"Extracted SHA-256 verification failed for {out_path}")
+
+              return actual_sha1, actual_sha256, actual_size
+
+          def download_attempt(url, dest_part):
+              if os.path.exists(dest_part):
+                  os.remove(dest_part)
+              req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+              with urllib.request.urlopen(req, timeout=180) as resp:
+                  if resp.status != 200:
+                      raise RuntimeError(f"Unexpected HTTP {resp.status}")
+                  ctype = (resp.headers.get("Content-Type") or "").lower()
+                  if "text/html" in ctype:
+                      raise RuntimeError(f"Unexpected Content-Type '{ctype}' (expected AAR archive)")
+                  cl = resp.headers.get("Content-Length")
+                  expected_len = int(cl) if cl and cl.isdigit() else None
+                  written = 0
+                  with open(dest_part, "wb") as out:
+                      while True:
+                          chunk = resp.read(1024 * 1024)
+                          if not chunk:
+                              break
+                          out.write(chunk)
+                          written += len(chunk)
+                  if written == 0:
+                      raise RuntimeError("Downloaded file is empty (0 bytes)")
+                  if expected_len is not None and written != expected_len:
+                      raise RuntimeError(f"Truncated transfer: got {written}, expected {expected_len}")
+                  return written
+
+          expected = resolve_expected()
+          used_source = None
+          actual_sha1 = ""
+          actual_sha256 = ""
+          actual_size = 0
+
+          if os.path.exists(aar_path):
+              try:
+                  actual_sha1, actual_sha256, actual_size = validate_and_extract_aar(aar_path, expected, extract=True)
+                  used_source = "cache"
+                  log(f"Reused verified cached AAR {aar_path} ({actual_size} bytes, sha1={actual_sha1}, sha256={actual_sha256})")
+              except Exception as e:
+                  log(f"Cached AAR failed validation ({e}); deleting corrupt cache file and re-downloading.")
+                  os.remove(aar_path)
+
+          if used_source is None:
+              errors = []
+              part_path = f"{aar_path}.part"
+              for base in repos:
+                  url = f"{base}/{rel_path}"
+                  for attempt in range(1, MAX_ATTEMPTS_PER_MIRROR + 1):
+                      try:
+                          log(f"Downloading {url} (attempt {attempt}/{MAX_ATTEMPTS_PER_MIRROR})")
+                          download_attempt(url, part_path)
+                          actual_sha1, actual_sha256, actual_size = validate_and_extract_aar(part_path, expected, extract=True)
+                          os.replace(part_path, aar_path)
+                          used_source = url
+                          log(f"Verified & staged AAR from {url} ({actual_size} bytes, sha1={actual_sha1}, sha256={actual_sha256})")
+                          break
+                      except urllib.error.HTTPError as e:
+                          if os.path.exists(part_path):
+                              os.remove(part_path)
+                          ra = e.headers.get("Retry-After") if e.headers else None
+                          errors.append(f"{url} [attempt {attempt}]: HTTP {e.code} {e.reason}")
+                          if e.code in RETRYABLE_CODES and attempt < MAX_ATTEMPTS_PER_MIRROR:
+                              wait = compute_delay(attempt, ra)
+                              log(f"HTTP {e.code} (Retry-After={ra!r}) on {url}; sleeping {wait:.1f}s before retry")
+                              time.sleep(wait)
+                              continue
+                          log(f"Mirror exhausted/non-retryable HTTP {e.code} on {url}; trying next fallback mirror")
+                          break
+                      except Exception as e:
+                          if os.path.exists(part_path):
+                              os.remove(part_path)
+                          errors.append(f"{url} [attempt {attempt}]: {e}")
+                          if attempt < MAX_ATTEMPTS_PER_MIRROR:
+                              wait = compute_delay(attempt)
+                              log(f"Error on {url} ({e}); sleeping {wait:.1f}s before retry")
+                              time.sleep(wait)
+                              continue
+                          log(f"Mirror exhausted on {url} ({e}); trying next fallback mirror")
+                          break
+                  if used_source is not None:
+                      break
+              if used_source is None:
+                  raise RuntimeError(
+                      "Failed to download & verify Android ONNX Runtime AAR from all Maven Central mirrors:\n"
+                      + "\n".join(errors)
+                  )
+
+          for abi in ("arm64-v8a", "armeabi-v7a"):
+              so_path = os.path.join("dist-release", "jniLibs", abi, "libonnxruntime.so")
+              if not os.path.isfile(so_path) or os.path.getsize(so_path) <= 0:
+                  raise RuntimeError(f"Final staged library missing or empty: {so_path}")
+
+          with open(meta_out, "w", encoding="utf-8") as mf:
+              json.dump({
+                  "ortArchiveSha1": actual_sha1,
+                  "ortArchiveSha256": actual_sha256,
+                  "ortArchiveSizeBytes": actual_size,
+                  "ortDownloadSource": used_source,
+              }, mf)
           PY
-            rm -f "$AAR_PATH"
             test -s dist-release/jniLibs/arm64-v8a/libonnxruntime.so
             test -s dist-release/jniLibs/armeabi-v7a/libonnxruntime.so
           fi
@@ -681,7 +1625,12 @@ jobs:
 
           python3 - <<'PY' > dist-release/build-metadata.json
           import json, os
-          print(json.dumps({
+          extra = {}
+          meta_path = os.environ.get("ORT_META_JSON", "")
+          if meta_path and os.path.exists(meta_path):
+              with open(meta_path, "r", encoding="utf-8") as f:
+                  extra = json.load(f)
+          out = {
               "platform": "android-ndk",
               "abis": ["arm64-v8a", "armeabi-v7a"],
               "sourceRepo": os.environ["SOURCE_REPO"],
@@ -691,7 +1640,10 @@ jobs:
               "androidPackageId": "com.chatocong",
               "onnxFeatureEnabled": os.environ["ENABLE_ONNX"] == "true",
               "ortVersion": os.environ["ORT_VER"] if os.environ["ENABLE_ONNX"] == "true" else None,
-          }, indent=2))
+          }
+          if out["onnxFeatureEnabled"]:
+              out.update(extra)
+          print(json.dumps(out, indent=2))
           PY
 
           (cd dist-release && find . -type f ! -name 'SHA256SUMS.txt' | sort | xargs sha256sum > SHA256SUMS.txt)
