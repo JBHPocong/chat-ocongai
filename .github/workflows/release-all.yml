@@ -427,8 +427,20 @@ jobs:
           set -euo pipefail
           node ../scripts/release/sync-flutter-version.mjs --version "$BUILD_VER" --build-number "$BUILD_CODE" --flutter-dir .
           node ../scripts/release/sync-flutter-version.mjs --version "$BUILD_VER" --build-number "$BUILD_CODE" --flutter-dir . --verify
+          if grep -RqsE --include='*.dart' '\bMyApp\b' lib test; then
+            echo "::error::Referensi kelas template MyApp ditemukan di flutter_desktop; gunakan ChatOcongDesktopApp."
+            exit 1
+          fi
+          test -f test/widget_test.dart
           if [ ! -d linux ]; then
-            flutter create --platforms=linux --org com.chatocong --project-name chat_ocong_desktop .
+            SCAFFOLD_TMP="$(mktemp -d)"
+            cp pubspec.yaml "$SCAFFOLD_TMP/pubspec.yaml"
+            (
+              cd "$SCAFFOLD_TMP"
+              flutter create --platforms=linux --org com.chatocong --project-name chat_ocong_desktop .
+            )
+            cp -a "$SCAFFOLD_TMP/linux" ./linux
+            rm -rf "$SCAFFOLD_TMP"
           fi
           flutter pub get
           flutter analyze --fatal-infos
@@ -836,9 +848,29 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node ..\scripts\release\sync-flutter-version.mjs --version "$env:BUILD_VER" --build-number "$env:BUILD_CODE" --flutter-dir . --verify
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $myAppHits = Get-ChildItem -Path @("lib", "test") -Filter "*.dart" -Recurse -File | Select-String -Pattern '\bMyApp\b'
+          if ($myAppHits) {
+            throw "Referensi kelas template MyApp ditemukan di flutter_desktop; gunakan ChatOcongDesktopApp."
+          }
+          if (-not (Test-Path "test\widget_test.dart" -PathType Leaf)) {
+            throw "flutter_desktop\test\widget_test.dart hilang."
+          }
           if (-not (Test-Path "windows")) {
-            flutter create --platforms=windows --org com.chatocong --project-name chat_ocong_desktop .
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $scaffoldTmp = Join-Path $env:RUNNER_TEMP ("flutter-scaffold-" + [Guid]::NewGuid().ToString("N"))
+            New-Item -ItemType Directory -Force -Path $scaffoldTmp | Out-Null
+            try {
+              Copy-Item "pubspec.yaml" (Join-Path $scaffoldTmp "pubspec.yaml")
+              Push-Location $scaffoldTmp
+              try {
+                flutter create --platforms=windows --org com.chatocong --project-name chat_ocong_desktop .
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              } finally {
+                Pop-Location
+              }
+              Copy-Item -Recurse -Force (Join-Path $scaffoldTmp "windows") ".\windows"
+            } finally {
+              if (Test-Path $scaffoldTmp) { Remove-Item -Recurse -Force $scaffoldTmp }
+            }
           }
           flutter pub get
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
