@@ -1,0 +1,1497 @@
+name: Release All Platforms (Windows, Linux, Android -> JBHPocong/chat-ocongai)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Versi rilis terpadu (misal: 1.2.0 atau v1.2.0)'
+        required: true
+        type: string
+      source_ref:
+        description: 'Branch, tag, atau commit SHA pada JBHPocong/chat-ocong (kosongkan untuk main)'
+        required: false
+        type: string
+        default: ''
+      android_version_code:
+        description: 'Override Android versionCode integer (kosongkan untuk auto-increment monoton)'
+        required: false
+        type: string
+        default: ''
+      release_notes:
+        description: 'Catatan rilis tambahan (Markdown, opsional)'
+        required: false
+        type: string
+        default: ''
+      update_required:
+        description: 'Tandai pembaruan Android wajib (updateRequired=true)'
+        required: false
+        type: boolean
+        default: false
+      minimum_supported_version_code:
+        description: 'Minimum supported Android versionCode (default 1)'
+        required: false
+        type: string
+        default: '1'
+      allow_overwrite:
+        description: 'Izinkan memperbarui tag rilis yang sudah ada di JBHPocong/chat-ocongai'
+        required: false
+        type: boolean
+        default: false
+      build_desktop_windows:
+        description: 'Bangun installer Windows Desktop (NSIS EXE + MSI)'
+        required: false
+        type: boolean
+        default: true
+      build_desktop_linux:
+        description: 'Bangun installer Linux Desktop (AppImage + DEB + RPM)'
+        required: false
+        type: boolean
+        default: true
+      build_android:
+        description: 'Bangun Android Release APK (signed permanent keystore)'
+        required: false
+        type: boolean
+        default: true
+  repository_dispatch:
+    types:
+      - release-all-platforms
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-all-${{ github.event.client_payload.source_ref || github.event.inputs.source_ref || github.event.client_payload.version || github.event.inputs.version || github.ref }}
+  cancel-in-progress: false
+
+env:
+  SOURCE_REPO: JBHPocong/chat-ocong
+  RELEASE_OWNER: JBHPocong
+  RELEASE_REPO_NAME: chat-ocongai
+  RELEASE_REPO: JBHPocong/chat-ocongai
+  EXPECTED_RELEASE_SHA1_DEFAULT: 21:5B:D3:AE:F2:EE:AD:CE:F8:95:1C:EF:2D:11:21:B6:0E:54:F8:93
+  SUPERTONIC3_REPO: Supertone/supertonic-3
+  ORT_VERSION_DEFAULT: '1.32.0'
+
+jobs:
+  prepare-version:
+    name: Prepare Unified Version & Validate Release Target
+    runs-on: ubuntu-latest
+    outputs:
+      source_ref: ${{ steps.inputs.outputs.source_ref }}
+      source_sha: ${{ steps.source_meta.outputs.source_sha }}
+      source_is_tag: ${{ steps.inputs.outputs.source_is_tag }}
+      release_notes: ${{ steps.inputs.outputs.release_notes }}
+      update_required: ${{ steps.inputs.outputs.update_required }}
+      minimum_supported_version_code: ${{ steps.inputs.outputs.minimum_supported_version_code }}
+      allow_overwrite: ${{ steps.inputs.outputs.allow_overwrite }}
+      build_desktop_windows: ${{ steps.inputs.outputs.build_desktop_windows }}
+      build_desktop_linux: ${{ steps.inputs.outputs.build_desktop_linux }}
+      build_android: ${{ steps.inputs.outputs.build_android }}
+      version: ${{ steps.resolve.outputs.version }}
+      desktop_version: ${{ steps.resolve.outputs.desktop_version }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+      android_version_name: ${{ steps.resolve.outputs.android_version_name }}
+      android_version_code: ${{ steps.resolve.outputs.android_version_code }}
+      is_prerelease: ${{ steps.resolve.outputs.is_prerelease }}
+      should_mark_latest: ${{ steps.resolve.outputs.should_mark_latest }}
+      previous_release_tag: ${{ steps.resolve.outputs.previous_release_tag }}
+      same_tag_exists: ${{ steps.resolve.outputs.same_tag_exists }}
+      commit_log_notes: ${{ steps.notes.outputs.commit_log_notes }}
+    steps:
+      - name: Verify PRIVATE_REPO_TOKEN Secret Availability
+        env:
+          PRIVATE_REPO_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          set +x
+          if [ -z "${PRIVATE_REPO_TOKEN:-}" ]; then
+            echo "::error::Secret PRIVATE_REPO_TOKEN belum dikonfigurasi di repository publik ${GITHUB_REPOSITORY}. Tambahkan Fine-Grained PAT dengan izin read-only 'Contents: Read' HANYA pada repository ${SOURCE_REPO}."
+            exit 1
+          fi
+
+      - name: Normalize & Validate Trigger Inputs
+        id: inputs
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          WD_VERSION: ${{ github.event.inputs.version }}
+          WD_SOURCE_REF: ${{ github.event.inputs.source_ref }}
+          WD_VERSION_CODE: ${{ github.event.inputs.android_version_code }}
+          WD_RELEASE_NOTES: ${{ github.event.inputs.release_notes }}
+          WD_UPDATE_REQUIRED: ${{ github.event.inputs.update_required }}
+          WD_MIN_SUPPORTED_CODE: ${{ github.event.inputs.minimum_supported_version_code }}
+          WD_ALLOW_OVERWRITE: ${{ github.event.inputs.allow_overwrite }}
+          WD_BUILD_WIN: ${{ github.event.inputs.build_desktop_windows }}
+          WD_BUILD_LINUX: ${{ github.event.inputs.build_desktop_linux }}
+          WD_BUILD_ANDROID: ${{ github.event.inputs.build_android }}
+          RD_VERSION: ${{ github.event.client_payload.version }}
+          RD_SOURCE_REF: ${{ github.event.client_payload.source_ref }}
+          RD_SOURCE_SHA: ${{ github.event.client_payload.source_sha }}
+          RD_SOURCE_IS_TAG: ${{ github.event.client_payload.source_is_tag }}
+          RD_VERSION_CODE: ${{ github.event.client_payload.android_version_code }}
+          RD_RELEASE_NOTES: ${{ github.event.client_payload.release_notes }}
+          RD_UPDATE_REQUIRED: ${{ github.event.client_payload.update_required }}
+          RD_MIN_SUPPORTED_CODE: ${{ github.event.client_payload.minimum_supported_version_code }}
+          RD_ALLOW_OVERWRITE: ${{ github.event.client_payload.allow_overwrite }}
+          RD_BUILD_WIN: ${{ github.event.client_payload.build_desktop_windows }}
+          RD_BUILD_LINUX: ${{ github.event.client_payload.build_desktop_linux }}
+          RD_BUILD_ANDROID: ${{ github.event.client_payload.build_android }}
+        run: |
+          node - <<'NODE'
+          const fs = require('node:fs');
+          const crypto = require('node:crypto');
+
+          const eventName = process.env.EVENT_NAME || '';
+          const isDispatchPayload = eventName === 'repository_dispatch';
+
+          const pick = (wdKey, rdKey, fallback = '') => {
+            const raw = isDispatchPayload ? process.env[rdKey] : process.env[wdKey];
+            if (raw === undefined || raw === null || raw === '') return fallback;
+            return String(raw);
+          };
+
+          const toBool = (raw, fallback) => {
+            if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
+            const norm = String(raw).trim().toLowerCase();
+            if (norm === 'true' || norm === '1' || norm === 'yes') return true;
+            if (norm === 'false' || norm === '0' || norm === 'no') return false;
+            return fallback;
+          };
+
+          const sourceRefRaw = pick('WD_SOURCE_REF', 'RD_SOURCE_REF', 'main').trim() || 'main';
+          const sourceShaRaw = isDispatchPayload ? String(process.env.RD_SOURCE_SHA || '').trim() : '';
+          const checkoutRef = sourceShaRaw || sourceRefRaw;
+
+          if (checkoutRef.startsWith('-') || /[\s\0]/.test(checkoutRef)) {
+            throw new Error(`source_ref/source_sha tidak valid: '${checkoutRef}'`);
+          }
+          if (sourceShaRaw && !/^[0-9a-fA-F]{7,40}$/.test(sourceShaRaw)) {
+            throw new Error(`Format source_sha tidak valid: '${sourceShaRaw}'`);
+          }
+
+          const sourceIsTag =
+            isDispatchPayload &&
+            (toBool(process.env.RD_SOURCE_IS_TAG, false) || sourceRefRaw.startsWith('refs/tags/'));
+
+          const minSupportedRaw = pick('WD_MIN_SUPPORTED_CODE', 'RD_MIN_SUPPORTED_CODE', '1').trim();
+          const minSupported = /^\d+$/.test(minSupportedRaw) ? minSupportedRaw : '1';
+
+          const version = pick('WD_VERSION', 'RD_VERSION', '').trim();
+          const versionCode = pick('WD_VERSION_CODE', 'RD_VERSION_CODE', '').trim();
+          const releaseNotes = pick('WD_RELEASE_NOTES', 'RD_RELEASE_NOTES', '');
+          const updateRequired = toBool(pick('WD_UPDATE_REQUIRED', 'RD_UPDATE_REQUIRED', 'false'), false);
+          const allowOverwrite = toBool(pick('WD_ALLOW_OVERWRITE', 'RD_ALLOW_OVERWRITE', 'false'), false);
+
+          const buildWin = sourceIsTag ? true : toBool(pick('WD_BUILD_WIN', 'RD_BUILD_WIN', 'true'), true);
+          const buildLinux = sourceIsTag ? true : toBool(pick('WD_BUILD_LINUX', 'RD_BUILD_LINUX', 'true'), true);
+          const buildAndroid = sourceIsTag ? true : toBool(pick('WD_BUILD_ANDROID', 'RD_BUILD_ANDROID', 'true'), true);
+
+          if (eventName === 'workflow_dispatch' && !version) {
+            throw new Error('Input version wajib diisi pada workflow_dispatch.');
+          }
+          if (eventName === 'repository_dispatch' && !version && !sourceRefRaw.startsWith('refs/tags/')) {
+            throw new Error('repository_dispatch memerlukan client_payload.version atau client_payload.source_ref berupa tag refs/tags/vX.Y.Z.');
+          }
+
+          const writeOutput = (key, value) => {
+            const str = String(value);
+            if (!str.includes('\n') && !str.includes('\r')) {
+              fs.appendFileSync(process.env.GITHUB_OUTPUT, `${key}=${str}\n`, 'utf8');
+              return;
+            }
+            let delim;
+            do {
+              delim = `EOF_${key}_${crypto.randomBytes(8).toString('hex')}`;
+            } while (str.includes(delim));
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `${key}<<${delim}\n${str}\n${delim}\n`, 'utf8');
+          };
+
+          writeOutput('checkout_ref', checkoutRef);
+          writeOutput('source_ref', sourceRefRaw);
+          writeOutput('source_is_tag', sourceIsTag ? 'true' : 'false');
+          writeOutput('input_version', version);
+          writeOutput('input_version_code', versionCode);
+          writeOutput('release_notes', releaseNotes);
+          writeOutput('update_required', updateRequired ? 'true' : 'false');
+          writeOutput('minimum_supported_version_code', minSupported);
+          writeOutput('allow_overwrite', allowOverwrite ? 'true' : 'false');
+          writeOutput('build_desktop_windows', buildWin ? 'true' : 'false');
+          writeOutput('build_desktop_linux', buildLinux ? 'true' : 'false');
+          writeOutput('build_android', buildAndroid ? 'true' : 'false');
+          NODE
+
+      - name: Checkout Private Source Repository
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ steps.inputs.outputs.checkout_ref }}
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Capture Immutable Source Commit SHA
+        id: source_meta
+        run: |
+          SOURCE_SHA="$(git rev-parse HEAD)"
+          echo "source_sha=${SOURCE_SHA}" >> "$GITHUB_OUTPUT"
+          echo "Checked out ${SOURCE_REPO} @ ${SOURCE_SHA}"
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Run Unified Release Script Unit Tests
+        run: node --test scripts/release/release-scripts.test.mjs
+
+      - name: Resolve Unified Version Against JBHPocong/chat-ocongai
+        id: resolve
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_REPO_TOKEN || github.token }}
+          SOURCE_REF: ${{ steps.inputs.outputs.source_ref }}
+          INPUT_VERSION: ${{ steps.inputs.outputs.input_version }}
+          INPUT_VERSION_CODE: ${{ steps.inputs.outputs.input_version_code }}
+          INPUT_ALLOW_OVERWRITE: ${{ steps.inputs.outputs.allow_overwrite }}
+        run: |
+          RELEASES_FILE="${RUNNER_TEMP}/public-releases.json"
+          if ! gh api "repos/${RELEASE_REPO}/releases?per_page=100" > "$RELEASES_FILE" 2>/dev/null; then
+            echo "::error::Gagal membaca daftar GitHub Releases dari ${RELEASE_REPO}. Pastikan repository ${RELEASE_REPO} ada dan token memiliki akses baca releases."
+            exit 1
+          fi
+
+          export RELEASES_JSON_FILE="$RELEASES_FILE"
+          OUT_JSON="$(node scripts/release/resolve-unified-version.mjs --write-github-env --fail-on-duplicate)"
+          rm -f "$RELEASES_FILE"
+
+          {
+            echo "version=$(node -e "const d=JSON.parse(process.argv[1]);process.stdout.write(d.VERSION);" "$OUT_JSON")"
+            echo "desktop_version=$(node -e "const d=JSON.parse(process.argv[1]);process.stdout.write(d.DESKTOP_VERSION);" "$OUT_JSON")"
+            echo "release_tag=$(node -e "const d=JSON.parse(process.argv[1]);process.stdout.write(d.RELEASE_TAG);" "$OUT_JSON")"
+            echo "android_version_name=$(node -e "const d=JSON.parse(process.argv[1]);process.stdout.write(d.ANDROID_VERSION_NAME);" "$OUT_JSON")"
+            echo "android_version_code=$(node -e "const d=JSON.parse(process.argv[1]);process.stdout.write(d.ANDROID_VERSION_CODE);" "$OUT_JSON")"
+            echo "is_prerelease=$(node -e "const d=JSON.parse(process.argv[1]);process.stdout.write(d.IS_PRERELEASE);" "$OUT_JSON")"
+            echo "should_mark_latest=$(node -e "const d=JSON.parse(process.argv[1]);process.stdout.write(d.SHOULD_MARK_LATEST);" "$OUT_JSON")"
+            echo "previous_release_tag=$(node -e "const d=JSON.parse(process.argv[1]);process.stdout.write(d.PREVIOUS_RELEASE_TAG);" "$OUT_JSON")"
+            echo "same_tag_exists=$(node -e "const d=JSON.parse(process.argv[1]);process.stdout.write(d.SAME_TAG_EXISTS);" "$OUT_JSON")"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "## Unified Release Plan" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Private Source Repo: \`${SOURCE_REPO}\` @ \`${{ steps.source_meta.outputs.source_sha }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Public Release Repo: \`${RELEASE_REPO}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Release Tag: \`$(node -e "const d=JSON.parse(process.argv[1]);process.stdout.write(d.RELEASE_TAG);" "$OUT_JSON")\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Desktop Version: \`$(node -e "const d=JSON.parse(process.argv[1]);process.stdout.write(d.DESKTOP_VERSION);" "$OUT_JSON")\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Android Version: \`$(node -e "const d=JSON.parse(process.argv[1]);process.stdout.write(d.ANDROID_VERSION_NAME + ' (versionCode=' + d.ANDROID_VERSION_CODE + ')');" "$OUT_JSON")\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Collect Commit Summary Notes
+        id: notes
+        env:
+          PREV_TAG: ${{ steps.resolve.outputs.previous_release_tag }}
+        run: |
+          COMMIT_NOTES=""
+          if [ -n "${PREV_TAG:-}" ] && git rev-parse --verify -q "refs/tags/${PREV_TAG}" >/dev/null 2>&1; then
+            COMMIT_NOTES="$(git log --no-merges -n 20 --pretty='- %s' "${PREV_TAG}..HEAD" || true)"
+          fi
+          if [ -z "$COMMIT_NOTES" ]; then
+            COMMIT_NOTES="$(git log --no-merges -n 10 --pretty='- %s' || true)"
+          fi
+          DELIM="EOF_COMMIT_NOTES_${RANDOM}_${RANDOM}_$$"
+          {
+            echo "commit_log_notes<<${DELIM}"
+            printf '%s\n' "$COMMIT_NOTES"
+            echo "${DELIM}"
+          } >> "$GITHUB_OUTPUT"
+
+  build-rust-native:
+    name: Build Rust Core & Supertonic 3 Native (ONNX Runtime)
+    needs: prepare-version
+    if: needs.prepare-version.outputs.build_desktop_linux == 'true' || needs.prepare-version.outputs.build_desktop_windows == 'true' || needs.prepare-version.outputs.build_android == 'true'
+    uses: ./.github/workflows/build-rust-native.yml
+    with:
+      source_ref: ${{ needs.prepare-version.outputs.source_ref }}
+      source_sha: ${{ needs.prepare-version.outputs.source_sha }}
+      enable_onnx_feature: true
+      ort_version: '1.32.0'
+      artifact_retention_days: 14
+      build_linux: ${{ needs.prepare-version.outputs.build_desktop_linux == 'true' }}
+      build_windows: ${{ needs.prepare-version.outputs.build_desktop_windows == 'true' }}
+      build_android: ${{ needs.prepare-version.outputs.build_android == 'true' }}
+    secrets: inherit
+
+  build-desktop-linux:
+    name: Build Linux Desktop (AppImage / DEB / RPM)
+    needs: [prepare-version, build-rust-native]
+    if: needs.prepare-version.outputs.build_desktop_linux == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - name: Checkout Private Source Repository
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.prepare-version.outputs.source_sha }}
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          persist-credentials: false
+
+      - name: Ensure Executable Bits on rpmbuild-shim
+        run: |
+          chmod +x scripts/rpmbuild-shim/rpmbuild
+          ls -la scripts/rpmbuild-shim/rpmbuild
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Linux Packaging Tools (rpm, dpkg-dev, binutils, libsecret, gtk3)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential python3 rpm dpkg-dev binutils libsecret-1-dev libgtk-3-0
+
+      - name: Install Desktop Dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Rebuild Native node-pty for Electron
+        run: npx electron-builder install-app-deps
+
+      - name: Verify node-pty ABI in Electron Runtime
+        run: ELECTRON_RUN_AS_NODE=1 ./node_modules/.bin/electron -e "const pty = require('node-pty'); if (typeof pty.spawn !== 'function') throw new Error('node-pty.spawn missing'); console.log('LINUX_ELECTRON_NODE_PTY_OK abi=' + process.versions.modules);"
+
+      - name: Download Rust Core + ONNX Runtime (Linux x64)
+        uses: actions/download-artifact@v4
+        with:
+          name: ocong-rust-linux-x64
+          path: ${{ runner.temp }}/ocong-rust-linux-x64
+
+      - name: Verify & Stage Linux Native Bundle into build-resources/rust
+        env:
+          EXPECTED_SOURCE_SHA: ${{ needs.prepare-version.outputs.source_sha }}
+          RUST_STAGE_DIR: ${{ runner.temp }}/ocong-rust-linux-x64
+        run: |
+          test -f "${RUST_STAGE_DIR}/build-metadata.json"
+          test -f "${RUST_STAGE_DIR}/SHA256SUMS.txt"
+          (cd "${RUST_STAGE_DIR}" && sha256sum -c SHA256SUMS.txt)
+          python3 - <<'PY'
+          import json, os, sys
+          meta_path = os.path.join(os.environ["RUST_STAGE_DIR"], "build-metadata.json")
+          with open(meta_path, "r", encoding="utf-8-sig") as f:
+              meta = json.load(f)
+          if meta.get("sourceSha") != os.environ["EXPECTED_SOURCE_SHA"]:
+              sys.exit(f"Linux native sourceSha mismatch: expected={os.environ['EXPECTED_SOURCE_SHA']} actual={meta.get('sourceSha')}")
+          if meta.get("platform") != "linux-x64":
+              sys.exit(f"Unexpected native platform: {meta.get('platform')}")
+          if not meta.get("onnxFeatureEnabled"):
+              sys.exit("Linux native bundle harus dibangun dengan enable_onnx_feature=true")
+          if meta.get("supertonicRepo") != os.environ["SUPERTONIC3_REPO"]:
+              sys.exit(f"Unexpected supertonicRepo: {meta.get('supertonicRepo')}")
+          print("LINUX_NATIVE_METADATA_OK", json.dumps(meta))
+          PY
+
+          rm -rf build-resources/rust
+          mkdir -p build-resources/rust/lib
+          cp "${RUST_STAGE_DIR}/ocong-supertonic-cli" build-resources/rust/ocong-supertonic-cli
+          cp "${RUST_STAGE_DIR}/libocong_platform.so" build-resources/rust/libocong_platform.so
+          cp -L "${RUST_STAGE_DIR}/lib/libonnxruntime.so" build-resources/rust/lib/libonnxruntime.so
+          chmod 755 build-resources/rust/ocong-supertonic-cli
+          chmod 644 build-resources/rust/libocong_platform.so build-resources/rust/lib/libonnxruntime.so
+          test -x build-resources/rust/ocong-supertonic-cli
+          test -r build-resources/rust/libocong_platform.so
+          test -r build-resources/rust/lib/libonnxruntime.so
+          test -f build-resources/rust/lib/libonnxruntime.so && test ! -L build-resources/rust/lib/libonnxruntime.so
+          file build-resources/rust/ocong-supertonic-cli build-resources/rust/libocong_platform.so build-resources/rust/lib/libonnxruntime.so | tee /tmp/linux-native-file.txt
+          grep -Eq 'ELF 64-bit.*x86-64' /tmp/linux-native-file.txt
+          ldd build-resources/rust/ocong-supertonic-cli build-resources/rust/libocong_platform.so
+          build-resources/rust/ocong-supertonic-cli --version
+          CORE_STATUS_JSON="$(build-resources/rust/ocong-supertonic-cli --core-status)"
+          printf '%s\n' "$CORE_STATUS_JSON"
+          python3 -c 'import json, sys; d=json.loads(sys.argv[1]); assert d.get("onnxFeatureEnabled") is True, f"onnxFeatureEnabled must be true: {d}"' "$CORE_STATUS_JSON"
+          if find build-resources/rust -type f \( -name '*.exe' -o -name '*.dll' \) | grep -q .; then
+            echo "::error::Binary Windows (.exe/.dll) terdeteksi di staging Linux build-resources/rust"
+            exit 1
+          fi
+          ls -lhR build-resources/rust
+
+      - name: Generate Icons, Verify Monaco Bundle & Stage Resources
+        env:
+          REQUIRE_RUST_NATIVE: '1'
+        run: |
+          npm run generate:icons
+          npm run verify:monaco
+          npm run prepare:resources:strict
+
+      - name: Run Desktop Syntax Checks & Unit Tests
+        env:
+          OCONG_SUPERTONIC_BIN: ${{ github.workspace }}/desktop/build-resources/rust/ocong-supertonic-cli
+        run: |
+          test -x "$OCONG_SUPERTONIC_BIN"
+          node --check src/main.cjs src/rust-core-bridge.cjs src/pty-manager.cjs
+          npm test
+
+      - name: Package Linux AppImage
+        id: pkg_appimage
+        continue-on-error: true
+        env:
+          DEBUG: electron-builder
+          TMPDIR: /tmp
+          BUILD_VER: ${{ needs.prepare-version.outputs.desktop_version }}
+          REQUIRE_RUST_NATIVE: '1'
+        run: |
+          npx electron-builder --linux AppImage --x64 --publish never \
+            --config.npmRebuild=false \
+            --config.productName=ChatOcongDesktop \
+            --config.extraMetadata.version="$BUILD_VER"
+          APPIMAGE_FILE="$(ls -1 dist/*.AppImage | head -n 1)"
+          test -s "$APPIMAGE_FILE"
+          ls -lh "$APPIMAGE_FILE"
+          for rel in \
+            "assets/vendor/monaco/monaco-editor.bundle.js" \
+            "assets/vendor/monaco/monaco-editor.bundle.css" \
+            "assets/vendor/monaco/codicon.ttf" \
+            "assets/vendor/monaco/workers/editor.worker.js" \
+            "assets/vendor/monaco/workers/json.worker.js" \
+            "assets/vendor/monaco/workers/css.worker.js" \
+            "assets/vendor/monaco/workers/html.worker.js" \
+            "assets/vendor/monaco/workers/ts.worker.js"; do
+            test -s "dist/linux-unpacked/resources/frontend/$rel" || { echo "::error::Missing or empty Monaco asset in AppImage unpacked output: $rel"; exit 1; }
+          done
+          test ! -e dist/linux-unpacked/resources/frontend/code-oss/out/vs/workbench/workbench.web.main.internal.js
+          test -f dist/linux-unpacked/resources/app.asar.unpacked/node_modules/node-pty/build/Release/pty.node
+          for rust_rel in \
+            "ocong-supertonic-cli" \
+            "libocong_platform.so" \
+            "lib/libonnxruntime.so"; do
+            test -s "dist/linux-unpacked/resources/rust/$rust_rel" || { echo "::error::Missing or empty Rust/ONNX asset in AppImage unpacked output: resources/rust/$rust_rel"; exit 1; }
+          done
+          test -x dist/linux-unpacked/resources/rust/ocong-supertonic-cli
+          test -r dist/linux-unpacked/resources/rust/libocong_platform.so
+          test -r dist/linux-unpacked/resources/rust/lib/libonnxruntime.so
+          test ! -L dist/linux-unpacked/resources/rust/lib/libonnxruntime.so
+          if [ -f dist/latest-linux.yml ]; then
+            cp dist/latest-linux.yml /tmp/latest-linux.appimage.yml
+          fi
+
+      - name: Package Linux DEB
+        id: pkg_deb
+        continue-on-error: true
+        env:
+          DEBUG: electron-builder
+          TMPDIR: /tmp
+          BUILD_VER: ${{ needs.prepare-version.outputs.desktop_version }}
+          REQUIRE_RUST_NATIVE: '1'
+        run: |
+          npx electron-builder --linux deb --x64 --publish never \
+            --config.npmRebuild=false \
+            --config.productName=ChatOcongDesktop \
+            --config.extraMetadata.version="$BUILD_VER"
+          DEB_FILE="$(ls -1 dist/*.deb | head -n 1)"
+          test -s "$DEB_FILE"
+          ls -lh "$DEB_FILE"
+          dpkg-deb -I "$DEB_FILE"
+          DEB_CONTENTS="$(dpkg-deb -c "$DEB_FILE")"
+          for req in \
+            "opt/ChatOcongDesktop/chat-ocong-desktop" \
+            "opt/ChatOcongDesktop/resources/app-update.yml" \
+            "opt/ChatOcongDesktop/resources/package-type" \
+            "opt/ChatOcongDesktop/resources/app.asar.unpacked/node_modules/node-pty/build/Release/pty.node" \
+            "opt/ChatOcongDesktop/resources/rust/ocong-supertonic-cli" \
+            "opt/ChatOcongDesktop/resources/rust/libocong_platform.so" \
+            "opt/ChatOcongDesktop/resources/rust/lib/libonnxruntime.so" \
+            "opt/ChatOcongDesktop/resources/frontend/index.html" \
+            "opt/ChatOcongDesktop/resources/frontend/assets/vendor/monaco/monaco-editor.bundle.js" \
+            "opt/ChatOcongDesktop/resources/frontend/assets/vendor/monaco/monaco-editor.bundle.css" \
+            "opt/ChatOcongDesktop/resources/frontend/assets/vendor/monaco/codicon.ttf" \
+            "opt/ChatOcongDesktop/resources/frontend/assets/vendor/monaco/workers/editor.worker.js" \
+            "opt/ChatOcongDesktop/resources/frontend/assets/vendor/monaco/workers/json.worker.js" \
+            "opt/ChatOcongDesktop/resources/frontend/assets/vendor/monaco/workers/css.worker.js" \
+            "opt/ChatOcongDesktop/resources/frontend/assets/vendor/monaco/workers/html.worker.js" \
+            "opt/ChatOcongDesktop/resources/frontend/assets/vendor/monaco/workers/ts.worker.js" \
+            "usr/share/applications/chat-ocong-desktop.desktop"; do
+            printf '%s\n' "$DEB_CONTENTS" | grep -Fq "$req" || { echo "::error::Missing required entry in DEB: $req"; exit 1; }
+          done
+          printf '%s\n' "$DEB_CONTENTS" | grep -Eq 'usr/share/icons/hicolor/.*/apps/chat-ocong-desktop\.png' || { echo "::error::Missing desktop icon in DEB under usr/share/icons/hicolor/"; exit 1; }
+
+      - name: Package Linux RPM
+        id: pkg_rpm
+        continue-on-error: true
+        env:
+          DEBUG: electron-builder
+          TMPDIR: /tmp
+          BUILD_VER: ${{ needs.prepare-version.outputs.desktop_version }}
+          REQUIRE_RUST_NATIVE: '1'
+        run: |
+          chmod +x scripts/rpmbuild-shim/rpmbuild
+          PATH="$PWD/scripts/rpmbuild-shim:$PATH" npx electron-builder --linux rpm --x64 --publish never \
+            --config.npmRebuild=false \
+            --config.productName=ChatOcongDesktop \
+            --config.extraMetadata.version="$BUILD_VER"
+          RPM_FILE="$(ls -1 dist/*.rpm | head -n 1)"
+          test -s "$RPM_FILE"
+          ls -lh "$RPM_FILE"
+          rpm -qip "$RPM_FILE"
+          RPM_CONTENTS="$(rpm -qlp "$RPM_FILE")"
+          for req in \
+            "opt/ChatOcongDesktop/chat-ocong-desktop" \
+            "opt/ChatOcongDesktop/resources/app-update.yml" \
+            "opt/ChatOcongDesktop/resources/package-type" \
+            "opt/ChatOcongDesktop/resources/app.asar.unpacked/node_modules/node-pty/build/Release/pty.node" \
+            "opt/ChatOcongDesktop/resources/rust/ocong-supertonic-cli" \
+            "opt/ChatOcongDesktop/resources/rust/libocong_platform.so" \
+            "opt/ChatOcongDesktop/resources/rust/lib/libonnxruntime.so" \
+            "opt/ChatOcongDesktop/resources/frontend/index.html" \
+            "opt/ChatOcongDesktop/resources/frontend/assets/vendor/monaco/monaco-editor.bundle.js" \
+            "opt/ChatOcongDesktop/resources/frontend/assets/vendor/monaco/monaco-editor.bundle.css" \
+            "opt/ChatOcongDesktop/resources/frontend/assets/vendor/monaco/codicon.ttf" \
+            "opt/ChatOcongDesktop/resources/frontend/assets/vendor/monaco/workers/editor.worker.js" \
+            "opt/ChatOcongDesktop/resources/frontend/assets/vendor/monaco/workers/json.worker.js" \
+            "opt/ChatOcongDesktop/resources/frontend/assets/vendor/monaco/workers/css.worker.js" \
+            "opt/ChatOcongDesktop/resources/frontend/assets/vendor/monaco/workers/html.worker.js" \
+            "opt/ChatOcongDesktop/resources/frontend/assets/vendor/monaco/workers/ts.worker.js" \
+            "usr/share/applications/chat-ocong-desktop.desktop"; do
+            printf '%s\n' "$RPM_CONTENTS" | grep -Fq "$req" || { echo "::error::Missing required entry in RPM: $req"; exit 1; }
+          done
+          printf '%s\n' "$RPM_CONTENTS" | grep -Eq 'usr/share/icons/hicolor/.*/apps/chat-ocong-desktop\.png' || { echo "::error::Missing desktop icon in RPM under usr/share/icons/hicolor/"; exit 1; }
+
+      - name: Prepare Flat Linux Release Staging Directory
+        if: always()
+        env:
+          BUILD_VER: ${{ needs.prepare-version.outputs.desktop_version }}
+          RELEASE_TAG: ${{ needs.prepare-version.outputs.release_tag }}
+          SOURCE_SHA: ${{ needs.prepare-version.outputs.source_sha }}
+          ORT_VER: ${{ needs.build-rust-native.outputs.ort_version || env.ORT_VERSION_DEFAULT }}
+        run: |
+          mkdir -p dist-release/status dist-release/metadata
+          if [ -f /tmp/latest-linux.appimage.yml ]; then
+            cp /tmp/latest-linux.appimage.yml dist-release/latest-linux.yml
+          elif [ -f dist/latest-linux.yml ]; then
+            cp dist/latest-linux.yml dist-release/latest-linux.yml
+          fi
+          cp dist/*.AppImage dist-release/ 2>/dev/null || true
+          cp dist/*.deb dist-release/ 2>/dev/null || true
+          cp dist/*.rpm dist-release/ 2>/dev/null || true
+          cat > dist-release/status/build-status-linux.json <<EOF
+          {
+            "linux-appimage": "${{ steps.pkg_appimage.outcome }}",
+            "linux-deb": "${{ steps.pkg_deb.outcome }}",
+            "linux-rpm": "${{ steps.pkg_rpm.outcome }}"
+          }
+          EOF
+          python3 - <<'PY' > dist-release/metadata/build-metadata.json
+          import datetime, json, os
+          print(json.dumps({
+              "appName": "Chat OcongAI",
+              "packageId": "com.chatocong.desktop",
+              "version": os.environ["BUILD_VER"],
+              "releaseTag": os.environ["RELEASE_TAG"],
+              "sourceRepo": os.environ["SOURCE_REPO"],
+              "sourceSha": os.environ["SOURCE_SHA"],
+              "platform": "linux",
+              "arch": "x64",
+              "targets": ["AppImage", "deb", "rpm"],
+              "rustCore": "ocong-supertonic-cli + libocong_platform.so",
+              "ptyBackend": "rust-unix-pty",
+              "supertonicRepo": os.environ["SUPERTONIC3_REPO"],
+              "onnxRuntimeEnabled": True,
+              "ortVersion": os.environ["ORT_VER"],
+              "builtAt": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+          }, indent=2))
+          PY
+          (cd dist-release && find . -maxdepth 1 -type f | sort | sed 's|^\./||' | xargs -r sha256sum > metadata/SHA256SUMS.txt)
+          ls -la dist-release/ dist-release/metadata/
+
+      - name: Upload Linux Release Staging Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chat-ocongai-linux-x64
+          path: desktop/dist-release/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Verify All Linux Targets Succeeded
+        if: always()
+        run: |
+          echo "## Linux Release Build Status" >> "$GITHUB_STEP_SUMMARY"
+          echo "- AppImage: ${{ steps.pkg_appimage.outcome }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- DEB: ${{ steps.pkg_deb.outcome }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- RPM: ${{ steps.pkg_rpm.outcome }}" >> "$GITHUB_STEP_SUMMARY"
+          if [ "${{ steps.pkg_appimage.outcome }}" != "success" ] || [ "${{ steps.pkg_deb.outcome }}" != "success" ] || [ "${{ steps.pkg_rpm.outcome }}" != "success" ]; then
+            echo "::error::Target Linux gagal (AppImage=${{ steps.pkg_appimage.outcome }}, DEB=${{ steps.pkg_deb.outcome }}, RPM=${{ steps.pkg_rpm.outcome }})."
+            exit 1
+          fi
+
+  build-desktop-windows:
+    name: Build Windows Desktop (NSIS EXE + Isolated MSI)
+    needs: [prepare-version, build-rust-native]
+    if: needs.prepare-version.outputs.build_desktop_windows == 'true'
+    runs-on: windows-2022
+    timeout-minutes: 35
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - name: Disable Git autocrlf Before Checkout
+        working-directory: ${{ runner.temp }}
+        shell: pwsh
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+
+      - name: Checkout Private Source Repository
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.prepare-version.outputs.source_sha }}
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          persist-credentials: false
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Verify Visual Studio 2022 C++ Toolchain
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path $vswhere)) { throw "vswhere.exe tidak ditemukan" }
+          $vsJson = & $vswhere -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -format json | ConvertFrom-Json
+          $vs2022 = $vsJson | Where-Object { $_.installationVersion -match '^17\.' } | Sort-Object installationVersion -Descending | Select-Object -First 1
+          if (-not $vs2022) { throw "Visual Studio 2022 (17.x) tidak ditemukan" }
+          "GYP_MSVS_VERSION=2022" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "npm_config_msvs_version=2022" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Install Desktop Dependencies & Apply WiX Compatibility Patch
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          npm ci --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/ensure-wix-msi-compat.cjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Rebuild & Verify Native node-pty in Electron Runtime
+        shell: pwsh
+        env:
+          npm_config_python: python
+        run: |
+          $ErrorActionPreference = 'Stop'
+          npx electron-builder install-app-deps
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:ELECTRON_RUN_AS_NODE = "1"
+          & ".\node_modules\.bin\electron.cmd" -e "const pty = require('node-pty'); if (typeof pty.spawn !== 'function') throw new Error('node-pty.spawn missing'); console.log('WIN_ELECTRON_NODE_PTY_OK abi=' + process.versions.modules);"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Download Rust Core + ONNX Runtime (Windows x64)
+        uses: actions/download-artifact@v4
+        with:
+          name: ocong-rust-windows-x64
+          path: ${{ runner.temp }}\ocong-rust-windows-x64
+
+      - name: Verify & Stage Windows Native Bundle into build-resources\rust
+        shell: pwsh
+        env:
+          EXPECTED_SOURCE_SHA: ${{ needs.prepare-version.outputs.source_sha }}
+          RUST_STAGE_DIR: ${{ runner.temp }}\ocong-rust-windows-x64
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = $env:RUST_STAGE_DIR
+          $metaPath = Join-Path $stage "build-metadata.json"
+          $sumsPath = Join-Path $stage "SHA256SUMS.txt"
+          if (-not (Test-Path $metaPath -PathType Leaf)) { throw "build-metadata.json hilang pada artifact Windows native" }
+          if (-not (Test-Path $sumsPath -PathType Leaf)) { throw "SHA256SUMS.txt hilang pada artifact Windows native" }
+
+          $meta = Get-Content -Path $metaPath -Raw | ConvertFrom-Json
+          if ($meta.sourceSha -ne $env:EXPECTED_SOURCE_SHA) {
+            throw "Windows native sourceSha mismatch: expected=$($env:EXPECTED_SOURCE_SHA) actual=$($meta.sourceSha)"
+          }
+          if ($meta.platform -ne "windows-x64") {
+            throw "Unexpected native platform: $($meta.platform)"
+          }
+          if (-not $meta.onnxFeatureEnabled) {
+            throw "Windows native bundle harus dibangun dengan enable_onnx_feature=true"
+          }
+          if ($meta.supertonicRepo -ne $env:SUPERTONIC3_REPO) {
+            throw "Unexpected supertonicRepo: $($meta.supertonicRepo)"
+          }
+
+          $rawSums = (Get-Content -Path $sumsPath -Raw).TrimStart([char]0xFEFF)
+          foreach ($line in ($rawSums -split "`r?`n")) {
+            $trimmed = $line.Trim()
+            if (-not $trimmed) { continue }
+            $parts = $trimmed -split '\s+', 2
+            if ($parts.Count -ne 2) { throw "Format baris SHA256SUMS tidak valid: $trimmed" }
+            $expectedHash = $parts[0].ToLowerInvariant()
+            $relName = $parts[1].Trim() -replace '^\./', ''
+            $targetFile = Join-Path $stage $relName
+            if (-not (Test-Path $targetFile -PathType Leaf)) { throw "File di SHA256SUMS tidak ditemukan: $relName" }
+            $actualHash = (Get-FileHash -Path $targetFile -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualHash -ne $expectedHash) {
+              throw "SHA-256 mismatch untuk $relName (expected=$expectedHash actual=$actualHash)"
+            }
+          }
+
+          if (Test-Path "build-resources\rust") { Remove-Item -Recurse -Force "build-resources\rust" }
+          New-Item -ItemType Directory -Force -Path "build-resources\rust" | Out-Null
+          foreach ($binName in @("ocong-supertonic-cli.exe", "ocong_platform.dll", "onnxruntime.dll")) {
+            $src = Join-Path $stage $binName
+            $dst = Join-Path "build-resources\rust" $binName
+            Copy-Item -Path $src -Destination $dst -Force
+            if (-not (Test-Path $dst -PathType Leaf) -or (Get-Item $dst).Length -eq 0) {
+              throw "Binary Windows native hilang atau kosong: $dst"
+            }
+            $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $dst).Path)
+            if ($bytes.Length -lt 64 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) {
+              throw "Header PE/MZ tidak valid pada $binName"
+            }
+            $peOffset = [System.BitConverter]::ToInt32($bytes, 60)
+            if ($peOffset -lt 0 -or ($peOffset + 6) -gt $bytes.Length) {
+              throw "Offset header PE tidak valid pada $binName"
+            }
+            $machine = [System.BitConverter]::ToUInt16($bytes, $peOffset + 4)
+            if ($machine -ne 0x8664) {
+              throw ("Arsitektur PE bukan x64 (0x8664) pada {0}: 0x{1:X4}" -f $binName, $machine)
+            }
+          }
+
+          & "build-resources\rust\ocong-supertonic-cli.exe" --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $coreStatusRaw = & "build-resources\rust\ocong-supertonic-cli.exe" --core-status
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $coreStatusRaw
+          $coreStatusObj = $coreStatusRaw | ConvertFrom-Json
+          if (-not $coreStatusObj.onnxFeatureEnabled) {
+            throw "ocong-supertonic-cli.exe --core-status melaporkan onnxFeatureEnabled=false"
+          }
+          Write-Host "WINDOWS_NATIVE_METADATA_OK $($meta | ConvertTo-Json -Compress)"
+          if (Get-ChildItem -Path "build-resources\rust" -Recurse -File -Filter "*.so") {
+            throw "Binary Linux (.so) terdeteksi di staging Windows build-resources\rust"
+          }
+          Get-ChildItem -Path "build-resources\rust" | Select-Object Name, Length
+
+      - name: Generate Icons, Verify Monaco Bundle & Stage Resources
+        shell: pwsh
+        env:
+          REQUIRE_RUST_NATIVE: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          npm run generate:icons
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run verify:monaco
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run prepare:resources:strict
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run Desktop Syntax Checks & Unit Tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          node --check src\main.cjs src\rust-core-bridge.cjs src\pty-manager.cjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package Windows NSIS (.exe + latest.yml + blockmap)
+        id: pkg_nsis
+        shell: pwsh
+        env:
+          DEBUG: electron-builder
+          CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+          BUILD_VER: ${{ needs.prepare-version.outputs.desktop_version }}
+          REQUIRE_RUST_NATIVE: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Test-Path "build\icon.ico" -PathType Leaf) -or -not (Test-Path "build\icon.png" -PathType Leaf)) {
+            throw "Icon desktop wajib hilang sebelum packaging: build\icon.ico atau build\icon.png"
+          }
+          if (-not (Test-Path "build-resources\frontend\assets\vendor\monaco\monaco-editor.bundle.js" -PathType Leaf)) {
+            throw "Staging Monaco hilang sebelum packaging: build-resources\frontend\assets\vendor\monaco\monaco-editor.bundle.js"
+          }
+          npx electron-builder --win nsis --x64 --publish never `
+            --config.npmRebuild=false `
+            --config.extraMetadata.version="$env:BUILD_VER"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exe = Get-ChildItem -Path "dist" -Filter "*.exe" | Select-Object -First 1
+          if (-not $exe -or $exe.Length -eq 0) { throw "Installer NSIS (.exe) gagal dibuat atau kosong" }
+          $appExe = Get-ChildItem -Path "dist\win-unpacked" -Filter "*.exe" | Select-Object -First 1
+          if (-not $appExe -or $appExe.Length -eq 0) { throw "Executable utama dist\win-unpacked\*.exe hilang atau kosong" }
+          if (-not (Test-Path "dist\latest.yml")) { throw "Metadata auto-update Windows dist\latest.yml tidak ditemukan" }
+          $reqPaths = @(
+            "dist\win-unpacked\resources\frontend\index.html",
+            "dist\win-unpacked\resources\frontend\assets\vendor\monaco\monaco-editor.bundle.js",
+            "dist\win-unpacked\resources\frontend\assets\vendor\monaco\monaco-editor.bundle.css",
+            "dist\win-unpacked\resources\frontend\assets\vendor\monaco\codicon.ttf",
+            "dist\win-unpacked\resources\frontend\assets\vendor\monaco\workers\editor.worker.js",
+            "dist\win-unpacked\resources\frontend\assets\vendor\monaco\workers\json.worker.js",
+            "dist\win-unpacked\resources\frontend\assets\vendor\monaco\workers\css.worker.js",
+            "dist\win-unpacked\resources\frontend\assets\vendor\monaco\workers\html.worker.js",
+            "dist\win-unpacked\resources\frontend\assets\vendor\monaco\workers\ts.worker.js",
+            "dist\win-unpacked\resources\app-update.yml",
+            "dist\win-unpacked\resources\app.asar.unpacked\node_modules\node-pty\build\Release\pty.node",
+            "dist\win-unpacked\resources\rust\ocong-supertonic-cli.exe",
+            "dist\win-unpacked\resources\rust\ocong_platform.dll",
+            "dist\win-unpacked\resources\rust\onnxruntime.dll"
+          )
+          foreach ($p in $reqPaths) {
+            if (-not (Test-Path $p -PathType Leaf) -or (Get-Item $p).Length -eq 0) {
+              throw "Resource desktop wajib hilang atau kosong: $p"
+            }
+          }
+          $legacyCodeOss = "dist\win-unpacked\resources\frontend\code-oss\out\vs\workbench\workbench.web.main.internal.js"
+          if (Test-Path $legacyCodeOss) {
+            throw "File legacy Code-OSS seharusnya tidak ada di paket Monaco: $legacyCodeOss"
+          }
+
+      - name: Package Windows MSI (Isolated via Prepackaged win-unpacked)
+        id: pkg_msi
+        if: always() && steps.pkg_nsis.outcome == 'success'
+        continue-on-error: true
+        shell: pwsh
+        env:
+          DEBUG: electron-builder
+          CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+          BUILD_VER: ${{ needs.prepare-version.outputs.desktop_version }}
+          REQUIRE_RUST_NATIVE: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          node scripts/ensure-wix-msi-compat.cjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $monacoPaths = @(
+            "dist\win-unpacked\resources\frontend\index.html",
+            "dist\win-unpacked\resources\frontend\assets\vendor\monaco\monaco-editor.bundle.js",
+            "dist\win-unpacked\resources\frontend\assets\vendor\monaco\monaco-editor.bundle.css",
+            "dist\win-unpacked\resources\frontend\assets\vendor\monaco\codicon.ttf",
+            "dist\win-unpacked\resources\frontend\assets\vendor\monaco\workers\editor.worker.js",
+            "dist\win-unpacked\resources\frontend\assets\vendor\monaco\workers\json.worker.js",
+            "dist\win-unpacked\resources\frontend\assets\vendor\monaco\workers\css.worker.js",
+            "dist\win-unpacked\resources\frontend\assets\vendor\monaco\workers\html.worker.js",
+            "dist\win-unpacked\resources\frontend\assets\vendor\monaco\workers\ts.worker.js",
+            "dist\win-unpacked\resources\rust\ocong-supertonic-cli.exe",
+            "dist\win-unpacked\resources\rust\ocong_platform.dll",
+            "dist\win-unpacked\resources\rust\onnxruntime.dll"
+          )
+          foreach ($p in $monacoPaths) {
+            if (-not (Test-Path $p -PathType Leaf) -or (Get-Item $p).Length -eq 0) {
+              throw "Aset wajib (Monaco / Rust / ONNX) untuk paket MSI (--prepackaged dist/win-unpacked) hilang atau kosong: $p"
+            }
+          }
+          npx electron-builder --win msi --x64 --publish never `
+            --config.npmRebuild=false `
+            --prepackaged dist/win-unpacked `
+            --config.extraMetadata.version="$env:BUILD_VER"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $msi = Get-ChildItem -Path "dist" -Filter "*.msi" | Select-Object -First 1
+          if (-not $msi -or $msi.Length -eq 0) { throw "Installer MSI (.msi) gagal dibuat atau kosong" }
+
+      - name: Prepare Flat Windows Release Staging Directory
+        if: always()
+        shell: pwsh
+        env:
+          BUILD_VER: ${{ needs.prepare-version.outputs.desktop_version }}
+          RELEASE_TAG: ${{ needs.prepare-version.outputs.release_tag }}
+          SOURCE_SHA: ${{ needs.prepare-version.outputs.source_sha }}
+          ORT_VER: ${{ needs.build-rust-native.outputs.ort_version || env.ORT_VERSION_DEFAULT }}
+        run: |
+          New-Item -ItemType Directory -Force -Path "dist-release\status" | Out-Null
+          New-Item -ItemType Directory -Force -Path "dist-release\metadata" | Out-Null
+          Copy-Item "dist\*.exe" "dist-release\" -ErrorAction SilentlyContinue
+          Copy-Item "dist\*.blockmap" "dist-release\" -ErrorAction SilentlyContinue
+          Copy-Item "dist\latest*.yml" "dist-release\" -ErrorAction SilentlyContinue
+          Copy-Item "dist\*.msi" "dist-release\" -ErrorAction SilentlyContinue
+          $statusObj = @{
+            "win-nsis" = "${{ steps.pkg_nsis.outcome }}"
+            "win-msi"  = "${{ steps.pkg_msi.outcome }}"
+          } | ConvertTo-Json
+          Set-Content -Path "dist-release\status\build-status-windows.json" -Value $statusObj -Encoding UTF8
+          $buildMeta = [ordered]@{
+            appName = "Chat OcongAI"
+            packageId = "com.chatocong.desktop"
+            version = $env:BUILD_VER
+            releaseTag = $env:RELEASE_TAG
+            sourceRepo = $env:SOURCE_REPO
+            sourceSha = $env:SOURCE_SHA
+            platform = "windows"
+            arch = "x64"
+            targets = @("nsis", "msi")
+            rustCore = "ocong-supertonic-cli.exe + ocong_platform.dll"
+            ptyBackend = "node-pty+rust-windows-pipe-fallback"
+            supertonicRepo = $env:SUPERTONIC3_REPO
+            onnxRuntimeEnabled = $true
+            ortVersion = $env:ORT_VER
+            builtAt = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+          } | ConvertTo-Json -Depth 4
+          Set-Content -Path "dist-release\metadata\build-metadata.json" -Value $buildMeta -Encoding UTF8
+          $sumLines = Get-ChildItem -Path "dist-release" -File | Sort-Object Name | ForEach-Object {
+            $h = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$h  $($_.Name)"
+          }
+          Set-Content -Path "dist-release\metadata\SHA256SUMS.txt" -Value ($sumLines -join "`n") -Encoding UTF8
+          Get-ChildItem -Path "dist-release" -Recurse | Select-Object FullName, Length
+
+      - name: Upload Windows Release Staging Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chat-ocongai-windows-x64
+          path: desktop/dist-release/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload Windows Debug Log on MSI or NSIS Failure
+        if: failure() || steps.pkg_nsis.outcome != 'success' || steps.pkg_msi.outcome != 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-debug-log
+          path: |
+            desktop/dist/builder-debug.log
+            desktop/dist/builder-debug.yml
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Verify Windows Primary NSIS Target (MSI Failure Isolated)
+        if: always()
+        shell: pwsh
+        run: |
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "## Windows Release Build Status"
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- NSIS (.exe): ${{ steps.pkg_nsis.outcome }}"
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- MSI (.msi): ${{ steps.pkg_msi.outcome }}"
+          if ("${{ steps.pkg_nsis.outcome }}" -ne "success") {
+            Write-Error "Build Windows NSIS (.exe) gagal."
+            exit 1
+          }
+          if ("${{ steps.pkg_msi.outcome }}" -ne "success") {
+            Write-Warning "Build Windows MSI gagal (diisolasi agar tidak memblokir NSIS .exe, Linux, atau Android)."
+          }
+
+  build-android:
+    name: Build Signed Android APK (com.chatocong)
+    needs: [prepare-version, build-rust-native]
+    if: needs.prepare-version.outputs.build_android == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: apk
+    steps:
+      - name: Checkout Private Source Repository
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.prepare-version.outputs.source_sha }}
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          persist-credentials: false
+
+      - name: Resolve Gradle Wrapper
+        run: |
+          if [ -f "./gradlew" ] && [ -f "gradle/wrapper/gradle-wrapper.jar" ]; then
+            chmod +x ./gradlew
+            echo "GRADLE_CMD=./gradlew" >> "$GITHUB_ENV"
+          else
+            echo "GRADLE_CMD=gradle" >> "$GITHUB_ENV"
+          fi
+
+      - name: Run Android Version Resolver Tests
+        run: python3 scripts/test-resolve-release-version.py
+
+      - name: Setup JDK 21 & Gradle 9.3.1
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.3.1'
+
+      - name: Setup Android SDK & Licenses
+        run: |
+          ANDROID_SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$ANDROID_SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_DIR" >> "$GITHUB_ENV"
+          SDKMANAGER="$(find "$ANDROID_SDK_DIR/cmdline-tools" -maxdepth 3 -type f -name sdkmanager 2>/dev/null | head -n 1 || true)"
+          mkdir -p "$ANDROID_SDK_DIR/licenses"
+          set +o pipefail
+          yes | "$SDKMANAGER" --licenses >/dev/null
+          set -o pipefail
+
+      - name: Prepare .env for Android Build
+        run: |
+          if [ ! -f ".env.example" ] && [ -f "../.env.example" ]; then cp ../.env.example .env.example; fi
+          if [ ! -f ".env" ]; then [ -f ".env.example" ] && cp .env.example .env || touch .env; fi
+
+      - name: Prepare & Validate Permanent Release Keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          EXPECTED_RELEASE_SHA1: ${{ vars.EXPECTED_RELEASE_SHA1 || env.EXPECTED_RELEASE_SHA1_DEFAULT }}
+        run: |
+          set +x
+          for var_name in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [ -z "${!var_name:-}" ]; then
+              echo "::error::Secret '$var_name' wajib diisi pada repository publik ${GITHUB_REPOSITORY} untuk penandatanganan APK permanen."
+              exit 1
+            fi
+          done
+          if [ "$ANDROID_KEY_ALIAS" = "androiddebugkey" ]; then
+            echo "::error::ANDROID_KEY_ALIAS tidak boleh androiddebugkey."
+            exit 1
+          fi
+          RELEASE_KEYSTORE_FILE="${RUNNER_TEMP}/chatocong-release.jks"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$RELEASE_KEYSTORE_FILE"
+          chmod 600 "$RELEASE_KEYSTORE_FILE"
+          KEYTOOL_INFO="$(LC_ALL=C keytool -list -v -keystore "$RELEASE_KEYSTORE_FILE" -alias "$ANDROID_KEY_ALIAS" -storepass:env ANDROID_KEYSTORE_PASSWORD 2>/dev/null || true)"
+          if [ -z "$KEYTOOL_INFO" ]; then
+            echo "::error::Permanent keystore atau alias/password tidak valid."
+            exit 1
+          fi
+          KEYSTORE_SHA1="$(printf '%s\n' "$KEYTOOL_INFO" | awk -F'SHA1: ' '/SHA1:/ {print $2; exit}' | tr -d '[:space:]' | tr '[:lower:]' '[:upper:]')"
+          if [ -z "$KEYSTORE_SHA1" ]; then
+            echo "::error::Gagal membaca SHA-1 dari permanent keystore."
+            exit 1
+          fi
+          if [ "$KEYSTORE_SHA1" = "E2:E9:34:25:CE:86:88:DB:51:D0:EF:84:5A:D3:F2:5B:EF:B2:27:BA" ]; then
+            echo "::error::Keystore tidak boleh memakai sertifikat debug.keystore."
+            exit 1
+          fi
+          EXPECTED_SHA1_NORM="$(printf '%s' "$EXPECTED_RELEASE_SHA1" | tr -d '[:space:]' | tr '[:lower:]' '[:upper:]')"
+          if [ "$KEYSTORE_SHA1" != "$EXPECTED_SHA1_NORM" ]; then
+            echo "::error::SHA-1 keystore (${KEYSTORE_SHA1}) tidak cocok dengan sertifikat permanen Chat OcongAI (${EXPECTED_SHA1_NORM})."
+            exit 1
+          fi
+          echo "KEYSTORE_PATH=$RELEASE_KEYSTORE_FILE" >> "$GITHUB_ENV"
+          echo "RELEASE_SIGNING_SHA1=$KEYSTORE_SHA1" >> "$GITHUB_ENV"
+
+      - name: Download Rust Core + ONNX Runtime (Android jniLibs)
+        uses: actions/download-artifact@v4
+        with:
+          name: ocong-rust-android-jnilibs
+          path: ${{ runner.temp }}/ocong-rust-android-jnilibs
+
+      - name: Verify & Stage Android Native jniLibs (arm64-v8a + armeabi-v7a)
+        env:
+          EXPECTED_SOURCE_SHA: ${{ needs.prepare-version.outputs.source_sha }}
+          RUST_STAGE_DIR: ${{ runner.temp }}/ocong-rust-android-jnilibs
+        run: |
+          test -f "${RUST_STAGE_DIR}/build-metadata.json"
+          test -f "${RUST_STAGE_DIR}/SHA256SUMS.txt"
+          (cd "${RUST_STAGE_DIR}" && sha256sum -c SHA256SUMS.txt)
+          python3 - <<'PY'
+          import json, os, sys
+          meta_path = os.path.join(os.environ["RUST_STAGE_DIR"], "build-metadata.json")
+          with open(meta_path, "r", encoding="utf-8-sig") as f:
+              meta = json.load(f)
+          if meta.get("sourceSha") != os.environ["EXPECTED_SOURCE_SHA"]:
+              sys.exit(f"Android native sourceSha mismatch: expected={os.environ['EXPECTED_SOURCE_SHA']} actual={meta.get('sourceSha')}")
+          if meta.get("platform") != "android-ndk":
+              sys.exit(f"Unexpected native platform: {meta.get('platform')}")
+          if not meta.get("onnxFeatureEnabled"):
+              sys.exit("Android native bundle harus dibangun dengan enable_onnx_feature=true")
+          if meta.get("supertonicRepo") != os.environ["SUPERTONIC3_REPO"]:
+              sys.exit(f"Unexpected supertonicRepo: {meta.get('supertonicRepo')}")
+          print("ANDROID_NATIVE_METADATA_OK", json.dumps(meta))
+          PY
+
+          python3 - <<'PY'
+          import pathlib, re, sys
+          gradle_text = pathlib.Path("app/build.gradle.kts").read_text(encoding="utf-8")
+          if 'applicationId = "com.chatocong"' not in gradle_text:
+              sys.exit("app/build.gradle.kts missing applicationId = \"com.chatocong\"")
+          kt_text = pathlib.Path("app/src/main/java/com/example/hybrid/OcongRustBridge.kt").read_text(encoding="utf-8")
+          rs_text = pathlib.Path("../rust/crates/ocong-platform/src/lib.rs").read_text(encoding="utf-8")
+          kt_syms = sorted(set(re.findall(r'private\s+external\s+fun\s+(native[A-Za-z0-9_]+)\s*\(', kt_text)))
+          if not kt_syms:
+              sys.exit("No native JNI methods found in OcongRustBridge.kt")
+          missing = [s for s in kt_syms if f"Java_com_example_hybrid_OcongRustBridge_{s}" not in rs_text]
+          if missing:
+              sys.exit(f"Missing Rust JNI exports in ocong-platform/src/lib.rs: {missing}")
+          print(f"ANDROID_JNI_PARITY_OK ({len(kt_syms)} symbols)")
+          PY
+
+          mkdir -p app/src/main/jniLibs/arm64-v8a app/src/main/jniLibs/armeabi-v7a
+          for abi in arm64-v8a armeabi-v7a; do
+            for lib in libocong_platform.so libonnxruntime.so; do
+              cp "${RUST_STAGE_DIR}/jniLibs/${abi}/${lib}" "app/src/main/jniLibs/${abi}/${lib}"
+              test -s "app/src/main/jniLibs/${abi}/${lib}" || { echo "::error::Library Android hilang atau kosong: app/src/main/jniLibs/${abi}/${lib}"; exit 1; }
+            done
+          done
+          file app/src/main/jniLibs/arm64-v8a/*.so app/src/main/jniLibs/armeabi-v7a/*.so
+          for lib in app/src/main/jniLibs/arm64-v8a/*.so; do
+            file "$lib" | grep -Eq 'ELF 64-bit.*(aarch64|ARM aarch64)' || { echo "::error::ABI arm64-v8a tidak valid pada $lib"; exit 1; }
+          done
+          for lib in app/src/main/jniLibs/armeabi-v7a/*.so; do
+            file "$lib" | grep -Eq 'ELF 32-bit.*ARM' || { echo "::error::ABI armeabi-v7a tidak valid pada $lib"; exit 1; }
+          done
+          ls -lhR app/src/main/jniLibs
+
+      - name: Build Signed Release APK
+        env:
+          STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          TARGET_VERSION_NAME: ${{ needs.prepare-version.outputs.android_version_name }}
+          TARGET_VERSION_CODE: ${{ needs.prepare-version.outputs.android_version_code }}
+        run: |
+          "$GRADLE_CMD" :app:assembleRelease \
+            --no-daemon \
+            --no-configuration-cache \
+            --stacktrace \
+            -Pandroid.builder.sdkDownload=true \
+            -PappVersionName="${TARGET_VERSION_NAME}" \
+            -PappVersionCode="${TARGET_VERSION_CODE}"
+
+      - name: Verify APK Signature, Version & Generate Public Metadata
+        env:
+          EXPECTED_RELEASE_SHA1: ${{ vars.EXPECTED_RELEASE_SHA1 || env.EXPECTED_RELEASE_SHA1_DEFAULT }}
+          TARGET_VERSION_NAME: ${{ needs.prepare-version.outputs.android_version_name }}
+          TARGET_VERSION_CODE: ${{ needs.prepare-version.outputs.android_version_code }}
+          TARGET_RELEASE_TAG: ${{ needs.prepare-version.outputs.release_tag }}
+          INPUT_RELEASE_NOTES: ${{ needs.prepare-version.outputs.release_notes }}
+          INPUT_UPDATE_REQUIRED: ${{ needs.prepare-version.outputs.update_required }}
+          INPUT_MIN_SUPPORTED_CODE: ${{ needs.prepare-version.outputs.minimum_supported_version_code }}
+        run: |
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -type f -name apksigner | sort -V | tail -n 1)"
+          AAPT2="$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -type f -name aapt2 | sort -V | tail -n 1)"
+          RELEASE_APK="$(find app/build/outputs/apk/release -maxdepth 2 -type f -name "*.apk" ! -name "*unsigned*" | head -n 1)"
+          CERT_OUTPUT="$("$APKSIGNER" verify --print-certs "$RELEASE_APK")"
+          printf '%s\n' "$CERT_OUTPUT"
+
+          ACTUAL_SHA1_HEX="$(printf '%s\n' "$CERT_OUTPUT" | awk '/certificate SHA-1 digest:/ {val=$NF; gsub(/[^0-9a-fA-F]/,"",val); print tolower(val); exit}')"
+          ACTUAL_SHA256_HEX="$(printf '%s\n' "$CERT_OUTPUT" | awk '/certificate SHA-256 digest:/ {val=$NF; gsub(/[^0-9a-fA-F]/,"",val); print tolower(val); exit}')"
+          KEYSTORE_HEX="$(printf '%s' "${RELEASE_SIGNING_SHA1:-}" | tr -d '[:space:]:' | tr '[:upper:]' '[:lower:]')"
+          if [ -z "$ACTUAL_SHA1_HEX" ] || [ "$ACTUAL_SHA1_HEX" != "$KEYSTORE_HEX" ]; then
+            echo "::error::SHA-1 Release APK tidak cocok dengan permanent keystore!"
+            exit 1
+          fi
+          EXPECTED_HEX="$(printf '%s' "$EXPECTED_RELEASE_SHA1" | tr -d '[:space:]:' | tr '[:upper:]' '[:lower:]')"
+          if [ "$ACTUAL_SHA1_HEX" != "$EXPECTED_HEX" ]; then
+            echo "::error::SHA-1 Release APK tidak cocok dengan EXPECTED_RELEASE_SHA1 (${EXPECTED_RELEASE_SHA1})!"
+            exit 1
+          fi
+
+          BADGING="$("$AAPT2" dump badging "$RELEASE_APK")"
+          APK_PKG="$(printf '%s\n' "$BADGING" | sed -n "s/^package: name='\([^']*\)'.*/\1/p" | head -n 1)"
+          APK_CODE="$(printf '%s\n' "$BADGING" | sed -n "s/^package: .*versionCode='\([0-9]*\)'.*/\1/p" | head -n 1)"
+          APK_NAME="$(printf '%s\n' "$BADGING" | sed -n "s/^package: .*versionName='\([^']*\)'.*/\1/p" | head -n 1)"
+          if [ "$APK_PKG" != "com.chatocong" ] || [ "$APK_CODE" != "$TARGET_VERSION_CODE" ] || [ "$APK_NAME" != "$TARGET_VERSION_NAME" ]; then
+            echo "::error::Metadata APK ($APK_PKG $APK_NAME/$APK_CODE) tidak sesuai target (com.chatocong $TARGET_VERSION_NAME/$TARGET_VERSION_CODE)."
+            exit 1
+          fi
+
+          APK_ZIP_LIST="$(unzip -l "$RELEASE_APK")"
+          for entry in \
+            "lib/arm64-v8a/libocong_platform.so" \
+            "lib/arm64-v8a/libonnxruntime.so" \
+            "lib/armeabi-v7a/libocong_platform.so" \
+            "lib/armeabi-v7a/libonnxruntime.so"; do
+            printf '%s\n' "$APK_ZIP_LIST" | grep -Eq "[[:space:]]+${entry}$" || { echo "::error::Library native wajib tidak ditemukan di dalam Release APK: $entry"; exit 1; }
+          done
+          echo "APK_NATIVE_LIBS_VERIFIED=arm64-v8a,armeabi-v7a (libocong_platform.so + libonnxruntime.so)"
+
+          mkdir -p dist-release/status dist-release/metadata
+          APK_FILENAME="chat-ocong-v${APK_NAME}.apk"
+          cp "$RELEASE_APK" "dist-release/${APK_FILENAME}"
+          APK_SHA256="$(sha256sum "dist-release/${APK_FILENAME}" | awk '{print tolower($1)}')"
+          APK_SIZE="$(wc -c < "dist-release/${APK_FILENAME}" | tr -d '[:space:]')"
+          RELEASE_DATE="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+          DOWNLOAD_URL="https://github.com/${RELEASE_REPO}/releases/download/${TARGET_RELEASE_TAG}/${APK_FILENAME}"
+          printf '%s  %s\n' "$APK_SHA256" "$APK_FILENAME" > "dist-release/${APK_FILENAME}.sha256"
+
+          export APK_CODE APK_NAME DOWNLOAD_URL APK_SIZE APK_SHA256 RELEASE_DATE APK_PKG ACTUAL_SHA256_HEX INPUT_RELEASE_NOTES INPUT_UPDATE_REQUIRED INPUT_MIN_SUPPORTED_CODE
+          export TARGET_RELEASE_TAG
+          export SOURCE_SHA="${{ needs.prepare-version.outputs.source_sha }}"
+          export ORT_VER="${{ needs.build-rust-native.outputs.ort_version || env.ORT_VERSION_DEFAULT }}"
+          python3 - <<'PY' > dist-release/update-metadata.json
+          import json, os
+          min_raw = (os.environ.get("INPUT_MIN_SUPPORTED_CODE") or "1").strip()
+          min_code = int(min_raw) if min_raw.isdigit() else 1
+          notes = (os.environ.get("INPUT_RELEASE_NOTES") or "").strip() or f"Pembaruan Chat OcongAI v{os.environ['APK_NAME']} (Build {os.environ['APK_CODE']})."
+          payload = {
+              "versionCode": int(os.environ["APK_CODE"]),
+              "versionName": os.environ["APK_NAME"],
+              "downloadUrl": os.environ["DOWNLOAD_URL"],
+              "releaseNotes": notes,
+              "fileSize": int(os.environ["APK_SIZE"]),
+              "sha256": os.environ["APK_SHA256"],
+              "releaseDate": os.environ["RELEASE_DATE"],
+              "minimumSupportedVersionCode": min_code,
+              "updateRequired": (os.environ.get("INPUT_UPDATE_REQUIRED") or "false").strip().lower() == "true",
+              "packageName": os.environ["APK_PKG"],
+              "signingSha256": os.environ["ACTUAL_SHA256_HEX"],
+          }
+          print(json.dumps(payload, indent=2, ensure_ascii=False))
+          PY
+
+          python3 - <<'PY' > dist-release/metadata/build-metadata.json
+          import json, os
+          print(json.dumps({
+              "appName": "Chat OcongAI",
+              "packageId": os.environ["APK_PKG"],
+              "version": os.environ["APK_NAME"],
+              "versionCode": int(os.environ["APK_CODE"]),
+              "releaseTag": os.environ["TARGET_RELEASE_TAG"],
+              "sourceRepo": os.environ["SOURCE_REPO"],
+              "sourceSha": os.environ["SOURCE_SHA"],
+              "platform": "android",
+              "abis": ["arm64-v8a", "armeabi-v7a"],
+              "rustCore": "libocong_platform.so (JNI)",
+              "supertonicRepo": os.environ["SUPERTONIC3_REPO"],
+              "onnxRuntimeEnabled": True,
+              "ortVersion": os.environ["ORT_VER"],
+              "builtAt": os.environ["RELEASE_DATE"],
+          }, indent=2))
+          PY
+          (cd dist-release && find . -maxdepth 1 -type f | sort | sed 's|^\./||' | xargs sha256sum > metadata/SHA256SUMS.txt)
+
+          printf '{\n  "android-apk": "success"\n}\n' > dist-release/status/build-status-android.json
+
+      - name: Cleanup Temporary Release Keystore
+        if: always()
+        run: |
+          if [ -n "${RUNNER_TEMP:-}" ] && [ -f "${RUNNER_TEMP}/chatocong-release.jks" ]; then
+            shred -u "${RUNNER_TEMP}/chatocong-release.jks" 2>/dev/null || rm -f "${RUNNER_TEMP}/chatocong-release.jks"
+          fi
+
+      - name: Upload Android Release Staging Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: chat-ocongai-android-apk
+          path: apk/dist-release/
+          if-no-files-found: error
+          retention-days: 14
+
+  publish-release:
+    name: Publish Unified GitHub Release -> JBHPocong/chat-ocongai
+    needs: [prepare-version, build-rust-native, build-desktop-linux, build-desktop-windows, build-android]
+    if: always() && needs.prepare-version.result == 'success'
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check Required Platform Jobs (Abort Before Publishing)
+        env:
+          SOURCE_IS_TAG: ${{ needs.prepare-version.outputs.source_is_tag }}
+          BUILD_WIN: ${{ needs.prepare-version.outputs.build_desktop_windows }}
+          BUILD_LINUX: ${{ needs.prepare-version.outputs.build_desktop_linux }}
+          BUILD_ANDROID: ${{ needs.prepare-version.outputs.build_android }}
+          RUST_RES: ${{ needs.build-rust-native.result }}
+          LINUX_RES: ${{ needs.build-desktop-linux.result }}
+          WIN_RES: ${{ needs.build-desktop-windows.result }}
+          ANDROID_RES: ${{ needs.build-android.result }}
+        run: |
+          FAILED=0
+
+          if [ "${SOURCE_IS_TAG:-false}" = "true" ]; then
+            for entry in "build-rust-native:${RUST_RES}" "build-desktop-linux:${LINUX_RES}" "build-desktop-windows:${WIN_RES}" "build-android:${ANDROID_RES}"; do
+              JOB_NAME="${entry%%:*}"
+              JOB_STAT="${entry#*:}"
+              if [ "$JOB_STAT" != "success" ]; then
+                echo "::error::Tag release mewajibkan job ${JOB_NAME} berstatus success (aktual: ${JOB_STAT}). Publikasi ke ${RELEASE_REPO} dibatalkan."
+                FAILED=1
+              fi
+            done
+          else
+            if [ "${BUILD_LINUX}" = "true" ] || [ "${BUILD_WIN}" = "true" ] || [ "${BUILD_ANDROID}" = "true" ]; then
+              if [ "$RUST_RES" != "success" ]; then
+                echo "::error::Job build-rust-native wajib success (aktual: ${RUST_RES})."
+                FAILED=1
+              fi
+            fi
+            if [ "${BUILD_LINUX}" = "true" ] && [ "$LINUX_RES" != "success" ]; then
+              echo "::error::Job build-desktop-linux diaktifkan tetapi berakhir dengan status: ${LINUX_RES}"
+              FAILED=1
+            fi
+            if [ "${BUILD_WIN}" = "true" ] && [ "$WIN_RES" != "success" ]; then
+              echo "::error::Job build-desktop-windows diaktifkan tetapi berakhir dengan status: ${WIN_RES}"
+              FAILED=1
+            fi
+            if [ "${BUILD_ANDROID}" = "true" ] && [ "$ANDROID_RES" != "success" ]; then
+              echo "::error::Job build-android diaktifkan tetapi berakhir dengan status: ${ANDROID_RES}"
+              FAILED=1
+            fi
+          fi
+
+          if [ "$FAILED" -ne 0 ]; then
+            echo "::error::Publikasi release ke ${RELEASE_REPO} dibatalkan sebelum upload agar rilis tidak parsial/rusak."
+            exit 1
+          fi
+
+      - name: Checkout Helper Scripts Only From Private Source (Never Published)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.prepare-version.outputs.source_sha }}
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          persist-credentials: false
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Download Built Release Artifacts
+        run: mkdir -p release-assets release-statuses
+
+      - name: Download Linux Desktop Artifacts
+        if: needs.build-desktop-linux.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: chat-ocongai-linux-x64
+          path: release-assets/
+
+      - name: Download Windows Desktop Artifacts
+        if: needs.build-desktop-windows.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: chat-ocongai-windows-x64
+          path: release-assets/
+
+      - name: Download Android Release APK Artifacts
+        if: needs.build-android.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: chat-ocongai-android-apk
+          path: release-assets/
+
+      - name: Verify Security, Build SHA256SUMS.txt, release-manifest.json & Notes
+        env:
+          VERSION: ${{ needs.prepare-version.outputs.version }}
+          DESKTOP_VERSION: ${{ needs.prepare-version.outputs.desktop_version }}
+          RELEASE_TAG: ${{ needs.prepare-version.outputs.release_tag }}
+          ANDROID_VERSION_NAME: ${{ needs.prepare-version.outputs.android_version_name }}
+          ANDROID_VERSION_CODE: ${{ needs.prepare-version.outputs.android_version_code }}
+          IS_PRERELEASE: ${{ needs.prepare-version.outputs.is_prerelease }}
+          INPUT_RELEASE_NOTES: ${{ needs.prepare-version.outputs.release_notes }}
+          COMMIT_LOG_NOTES: ${{ needs.prepare-version.outputs.commit_log_notes }}
+          WIN_RES: ${{ needs.build-desktop-windows.result }}
+          LINUX_RES: ${{ needs.build-desktop-linux.result }}
+          ANDROID_RES: ${{ needs.build-android.result }}
+          SOURCE_SHA: ${{ needs.prepare-version.outputs.source_sha }}
+          ENABLE_ONNX: ${{ needs.build-rust-native.outputs.enable_onnx_feature || 'true' }}
+          ORT_VERSION: ${{ needs.build-rust-native.outputs.ort_version || env.ORT_VERSION_DEFAULT }}
+          SUPERTONIC3_REPO: ${{ env.SUPERTONIC3_REPO }}
+          RELEASE_ASSETS_DIR: release-assets
+          RELEASE_STATUS_DIR: release-statuses
+        run: |
+          if [ -d release-assets/status ]; then
+            mv release-assets/status/*.json release-statuses/ 2>/dev/null || true
+            rm -rf release-assets/status
+          fi
+          rm -rf release-assets/metadata
+          ls -la release-assets/ release-statuses/
+          node scripts/release/generate-release-manifest.mjs
+          echo "=== SHA256SUMS.txt ==="
+          cat release-assets/SHA256SUMS.txt
+          echo "=== release-manifest.json ==="
+          cat release-assets/release-manifest.json
+          node scripts/release/verify-release-publish.mjs
+
+      - name: Publish Binary Release Assets to JBHPocong/chat-ocongai
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_REPO_TOKEN || github.token }}
+          RELEASE_TAG: ${{ needs.prepare-version.outputs.release_tag }}
+          VERSION: ${{ needs.prepare-version.outputs.version }}
+          IS_PRERELEASE: ${{ needs.prepare-version.outputs.is_prerelease }}
+          SHOULD_MARK_LATEST: ${{ needs.prepare-version.outputs.should_mark_latest }}
+          ALLOW_OVERWRITE: ${{ needs.prepare-version.outputs.allow_overwrite }}
+          RELEASE_ASSETS_DIR: release-assets
+        run: |
+          set +x
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "::error::Token publikasi release tidak tersedia untuk ${RELEASE_REPO}."
+            exit 1
+          fi
+
+          # Collect only audited binary & updater metadata files (never RELEASE_NOTES.md, never source code, never secrets)
+          mapfile -t UPLOAD_ASSETS < <(
+            node -e '
+              const fs = require("node:fs");
+              const manifest = JSON.parse(fs.readFileSync("release-assets/release-manifest.json", "utf8"));
+              const files = [...new Set([...manifest.assets.map((a) => a.filename), "SHA256SUMS.txt", "release-manifest.json"])];
+              for (const f of files) {
+                if (fs.existsSync("release-assets/" + f)) console.log("release-assets/" + f);
+              }
+            '
+          )
+
+          if [ "${#UPLOAD_ASSETS[@]}" -eq 0 ]; then
+            echo "::error::Tidak ada asset rilis teraudit yang siap diunggah."
+            exit 1
+          fi
+
+          MANIFEST_COMPLETENESS="$(node -e 'const fs=require("node:fs");const m=JSON.parse(fs.readFileSync("release-assets/release-manifest.json","utf8"));process.stdout.write(String(m.completeness||"partial"));')"
+
+          if [ "${IS_PRERELEASE}" = "true" ]; then
+            RELEASE_FLAGS=(--prerelease --latest=false)
+          elif [ "${SHOULD_MARK_LATEST}" = "true" ] && [ "${MANIFEST_COMPLETENESS}" = "complete" ]; then
+            RELEASE_FLAGS=(--prerelease=false --latest)
+          else
+            RELEASE_FLAGS=(--prerelease=false --latest=false)
+          fi
+
+          UPLOADED_COUNT=0
+          PRESERVED_COUNT=0
+
+          if gh release view "$RELEASE_TAG" --repo "$RELEASE_REPO" >/dev/null 2>&1; then
+            if [ "${ALLOW_OVERWRITE:-false}" != "true" ]; then
+              echo "::error::Release '${RELEASE_TAG}' sudah ada di ${RELEASE_REPO} dan allow_overwrite=false. Publikasi dibatalkan."
+              exit 1
+            fi
+
+            EXISTING_JSON="${RUNNER_TEMP}/existing-release.json"
+            UPLOAD_LIST="${RUNNER_TEMP}/upload-files.txt"
+            gh api "repos/${RELEASE_REPO}/releases/tags/${RELEASE_TAG}" > "$EXISTING_JSON"
+            PLAN_OUTPUT="$(EXISTING_RELEASE_JSON_FILE="$EXISTING_JSON" UPLOAD_PLAN_LIST_FILE="$UPLOAD_LIST" node scripts/release/plan-release-upload.mjs)"
+            echo "=== Release Upload Plan ==="
+            printf '%s\n' "$PLAN_OUTPUT"
+
+            mapfile -t TO_UPLOAD < <(grep -v '^[[:space:]]*$' "$UPLOAD_LIST" || true)
+            PRESERVED_COUNT="$(node -e "const d=JSON.parse(process.argv[1]);process.stdout.write(String(d.unchangedCount||0));" "$PLAN_OUTPUT")"
+            rm -f "$EXISTING_JSON" "$UPLOAD_LIST"
+
+            if [ "${#TO_UPLOAD[@]}" -gt 0 ]; then
+              gh release upload "$RELEASE_TAG" "${TO_UPLOAD[@]}" --repo "$RELEASE_REPO" --clobber
+              UPLOADED_COUNT="${#TO_UPLOAD[@]}"
+            else
+              echo "Semua asset rilis yang sudah ada identik; tidak ada asset yang perlu diunggah ulang."
+            fi
+
+            gh release edit "$RELEASE_TAG" \
+              --repo "$RELEASE_REPO" \
+              --title "Chat OcongAI v${VERSION}" \
+              --notes-file "release-assets/RELEASE_NOTES.md" \
+              "${RELEASE_FLAGS[@]}"
+          else
+            gh release create "$RELEASE_TAG" "${UPLOAD_ASSETS[@]}" \
+              --repo "$RELEASE_REPO" \
+              --title "Chat OcongAI v${VERSION}" \
+              --notes-file "release-assets/RELEASE_NOTES.md" \
+              "${RELEASE_FLAGS[@]}"
+            UPLOADED_COUNT="${#UPLOAD_ASSETS[@]}"
+          fi
+
+          echo "## Published Release Summary" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Release URL: https://github.com/${RELEASE_REPO}/releases/tag/${RELEASE_TAG}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Source Commit: \`${{ needs.prepare-version.outputs.source_sha }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Completeness: ${MANIFEST_COMPLETENESS}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Audited total files: ${#UPLOAD_ASSETS[@]}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Uploaded files: ${UPLOADED_COUNT}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Preserved identical files: ${PRESERVED_COUNT}" >> "$GITHUB_STEP_SUMMARY"
