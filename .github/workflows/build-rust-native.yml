@@ -395,17 +395,16 @@ jobs:
           ENABLE_ONNX: ${{ needs.prepare-source.outputs.enable_onnx_feature }}
         run: |
           cargo metadata --no-deps --offline --format-version 1 > /dev/null
-          cargo fmt --all -- --check || echo "::warning::cargo fmt check detected formatting differences"
+          cargo fmt --all -- --check
           cargo check --workspace
           cargo check -p ocong-platform --features android-jni
           cargo test --workspace
           cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p ocong-platform --features android-jni -- -D warnings
           if [ "${ENABLE_ONNX}" = "true" ]; then
             cargo clippy --workspace --all-targets --features ocong-tts/onnx -- -D warnings
             cargo clippy -p ocong-supertonic-cli --all-targets --features onnx -- -D warnings
             cargo clippy -p ocong-platform --features "android-jni,onnx" -- -D warnings
-          else
-            cargo clippy -p ocong-platform --features android-jni -- -D warnings
           fi
 
   build-linux-x64:
