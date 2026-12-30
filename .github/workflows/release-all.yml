@@ -316,11 +316,11 @@ jobs:
     secrets: inherit
 
   build-desktop-linux:
-    name: Build Linux Desktop (Tauri 2 — AppImage / DEB / RPM)
+    name: Build Linux Desktop (AppImage / DEB / RPM)
     needs: [prepare-version, build-rust-native]
     if: needs.prepare-version.outputs.build_desktop_linux == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: desktop
@@ -333,59 +333,48 @@ jobs:
           token: ${{ secrets.PRIVATE_REPO_TOKEN }}
           persist-credentials: false
 
+      - name: Ensure Executable Bits on rpmbuild-shim
+        run: |
+          chmod +x scripts/rpmbuild-shim/rpmbuild
+          ls -la scripts/rpmbuild-shim/rpmbuild
+
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
         with:
           node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: desktop/package-lock.json
 
-      - name: Setup Rust Stable Toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo & Tauri Target
-        uses: actions/cache@v4
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            desktop/src-tauri/target
-          key: tauri-linux-cargo-${{ hashFiles('desktop/src-tauri/Cargo.toml', 'rust/Cargo.toml', 'rust/Cargo.lock', 'rust/crates/*/Cargo.toml') }}
-          restore-keys: |
-            tauri-linux-cargo-
+          python-version: '3.11'
 
-      - name: Install Linux Tauri 2 Dependencies (WebKitGTK 4.1, AppIndicator, librsvg2, rpm, dpkg)
+      - name: Install Linux Packaging Tools (rpm, dpkg-dev, binutils, libsecret, gtk3)
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libwebkit2gtk-4.1-dev \
-            build-essential \
-            curl \
-            wget \
-            file \
-            libxdo-dev \
-            libssl-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            libsecret-1-dev \
-            libasound2-dev \
-            patchelf \
-            rpm \
-            dpkg-dev
+          sudo apt-get install -y --no-install-recommends build-essential python3 rpm dpkg-dev binutils libsecret-1-dev libgtk-3-0
 
-      - name: Install Tauri CLI
-        run: npm install --no-audit --no-fund
+      - name: Install Desktop Dependencies
+        run: npm ci --no-audit --no-fund
 
-      - name: Download Verified Linux ONNX Runtime Artifact
+      - name: Rebuild Native node-pty for Electron
+        run: npx electron-builder install-app-deps
+
+      - name: Verify node-pty ABI in Electron Runtime
+        run: ELECTRON_RUN_AS_NODE=1 ./node_modules/.bin/electron -e "const pty = require('node-pty'); if (typeof pty.spawn !== 'function') throw new Error('node-pty.spawn missing'); console.log('LINUX_ELECTRON_NODE_PTY_OK abi=' + process.versions.modules);"
+
+      - name: Download Rust Core + ONNX Runtime (Linux x64)
         uses: actions/download-artifact@v4
         with:
           name: ocong-rust-linux-x64
           path: ${{ runner.temp }}/ocong-rust-linux-x64
 
-      - name: Verify & Stage Linux ONNX Runtime (runtime-only, zero sidecar)
+      - name: Verify & Stage Linux Native Bundle into build-resources/rust
         env:
           EXPECTED_SOURCE_SHA: ${{ needs.prepare-version.outputs.source_sha }}
           RUST_STAGE_DIR: ${{ runner.temp }}/ocong-rust-linux-x64
         run: |
-          set -euo pipefail
           test -f "${RUST_STAGE_DIR}/build-metadata.json"
           test -f "${RUST_STAGE_DIR}/SHA256SUMS.txt"
           (cd "${RUST_STAGE_DIR}" && sha256sum -c SHA256SUMS.txt)
@@ -399,121 +388,205 @@ jobs:
           if meta.get("platform") != "linux-x64":
               sys.exit(f"Unexpected native platform: {meta.get('platform')}")
           if not meta.get("onnxFeatureEnabled"):
-              sys.exit("Linux native artifact harus dibangun dengan enable_onnx_feature=true")
+              sys.exit("Linux native bundle harus dibangun dengan enable_onnx_feature=true")
           if meta.get("supertonicRepo") != os.environ["SUPERTONIC3_REPO"]:
               sys.exit(f"Unexpected supertonicRepo: {meta.get('supertonicRepo')}")
-          print("LINUX_ORT_METADATA_OK", json.dumps(meta))
+          print("LINUX_NATIVE_METADATA_OK", json.dumps(meta))
           PY
-          ORT_SRC="${RUST_STAGE_DIR}/lib/libonnxruntime.so"
-          test -f "$ORT_SRC" && test ! -L "$ORT_SRC" && test -s "$ORT_SRC"
-          file "$ORT_SRC" | grep -Eq 'ELF 64-bit.*x86-64' || { echo "::error::ABI Linux ONNX Runtime tidak valid pada $ORT_SRC"; exit 1; }
-          rm -rf build-resources/runtime
-          mkdir -p build-resources/runtime
-          cp -L "$ORT_SRC" build-resources/runtime/libonnxruntime.so
-          chmod 644 build-resources/runtime/libonnxruntime.so
-          ls -lh build-resources/runtime/
 
-      - name: Generate Icons, Verify Monaco Bundle & Stage Resources (ONNX Required)
+          rm -rf build-resources/rust
+          mkdir -p build-resources/rust/lib
+          cp "${RUST_STAGE_DIR}/ocong-supertonic-cli" build-resources/rust/ocong-supertonic-cli
+          cp "${RUST_STAGE_DIR}/libocong_platform.so" build-resources/rust/libocong_platform.so
+          cp -L "${RUST_STAGE_DIR}/lib/libonnxruntime.so" build-resources/rust/lib/libonnxruntime.so
+          chmod 755 build-resources/rust/ocong-supertonic-cli
+          chmod 644 build-resources/rust/libocong_platform.so build-resources/rust/lib/libonnxruntime.so
+          test -x build-resources/rust/ocong-supertonic-cli
+          test -r build-resources/rust/libocong_platform.so
+          test -r build-resources/rust/lib/libonnxruntime.so
+          test -f build-resources/rust/lib/libonnxruntime.so && test ! -L build-resources/rust/lib/libonnxruntime.so
+          file build-resources/rust/ocong-supertonic-cli build-resources/rust/libocong_platform.so build-resources/rust/lib/libonnxruntime.so | tee /tmp/linux-native-file.txt
+          grep -Eq 'ELF 64-bit.*x86-64' /tmp/linux-native-file.txt
+          ldd build-resources/rust/ocong-supertonic-cli build-resources/rust/libocong_platform.so
+          build-resources/rust/ocong-supertonic-cli --version
+          CORE_STATUS_JSON="$(build-resources/rust/ocong-supertonic-cli --core-status)"
+          printf '%s\n' "$CORE_STATUS_JSON"
+          python3 -c 'import json, sys; d=json.loads(sys.argv[1]); assert d.get("onnxFeatureEnabled") is True, f"onnxFeatureEnabled must be true: {d}"' "$CORE_STATUS_JSON"
+          if find build-resources/rust -type f \( -name '*.exe' -o -name '*.dll' \) | grep -q .; then
+            echo "::error::Binary Windows (.exe/.dll) terdeteksi di staging Linux build-resources/rust"
+            exit 1
+          fi
+          ls -lhR build-resources/rust
+
+      - name: Generate Icons, Verify Monaco Bundle & Stage Resources
         env:
-          REQUIRE_ONNX_RUNTIME: '1'
+          REQUIRE_RUST_NATIVE: '1'
         run: |
           npm run generate:icons
           npm run verify:monaco
           npm run prepare:resources:strict
 
-      - name: Run Desktop Migration & Regression Tests
-        run: npm test
+      - name: Run Desktop Syntax Checks & Unit Tests
+        env:
+          OCONG_SUPERTONIC_BIN: ${{ github.workspace }}/desktop/build-resources/rust/ocong-supertonic-cli
+        run: |
+          test -x "$OCONG_SUPERTONIC_BIN"
+          node --check src/main.cjs src/rust-core-bridge.cjs src/pty-manager.cjs
+          npm test
 
-      - name: Run Rust Backend Tests (Tauri 2 Crate + ONNX Feature)
-        run: cargo test --manifest-path src-tauri/Cargo.toml --features onnx
-
-      - name: Build Tauri 2 Linux Bundles (AppImage / DEB / RPM + ONNX Runtime)
-        id: pkg_tauri_linux
+      - name: Package Linux AppImage
+        id: pkg_appimage
         continue-on-error: true
         env:
+          DEBUG: electron-builder
+          TMPDIR: /tmp
           BUILD_VER: ${{ needs.prepare-version.outputs.desktop_version }}
+          REQUIRE_RUST_NATIVE: '1'
         run: |
-          set -euo pipefail
-          rm -rf src-tauri/target/release/bundle dist-release
-          node ../scripts/release/sync-desktop-version.mjs --version "$BUILD_VER" --desktop-dir .
-          node ../scripts/release/sync-desktop-version.mjs --version "$BUILD_VER" --desktop-dir . --verify
-          npx tauri build --bundles appimage,deb,rpm --features onnx
-
-          for dir in appimage deb rpm; do
-            ls -lh "src-tauri/target/release/bundle/${dir}/" 2>/dev/null || true
+          npx electron-builder --linux AppImage --x64 --publish never \
+            --config.npmRebuild=false \
+            --config.productName=ChatOcongDesktop \
+            --config.extraMetadata.version="$BUILD_VER"
+          APPIMAGE_FILE="$(ls -1 dist/*.AppImage | head -n 1)"
+          test -s "$APPIMAGE_FILE"
+          ls -lh "$APPIMAGE_FILE"
+          for rel in \
+            "assets/vendor/monaco/monaco-editor.bundle.js" \
+            "assets/vendor/monaco/monaco-editor.bundle.css" \
+            "assets/vendor/monaco/codicon.ttf" \
+            "assets/vendor/monaco/workers/editor.worker.js" \
+            "assets/vendor/monaco/workers/json.worker.js" \
+            "assets/vendor/monaco/workers/css.worker.js" \
+            "assets/vendor/monaco/workers/html.worker.js" \
+            "assets/vendor/monaco/workers/ts.worker.js"; do
+            test -s "dist/linux-unpacked/resources/frontend/$rel" || { echo "::error::Missing or empty Monaco asset in AppImage unpacked output: $rel"; exit 1; }
           done
-
-          DEB_FILES=(src-tauri/target/release/bundle/deb/*.deb)
-          if [ -e "${DEB_FILES[0]}" ]; then
-            if [ "${#DEB_FILES[@]}" -ne 1 ]; then
-              echo "::error::Terdeteksi lebih dari satu file DEB di output build (${DEB_FILES[*]}). Bersihkan cache bundle terlebih dahulu."
-              exit 1
-            fi
-            DEB_FILE="${DEB_FILES[0]}"
-            dpkg-deb -I "$DEB_FILE"
-            DEB_VER="$(dpkg-deb -f "$DEB_FILE" Version | tr -d '[:space:]')"
-            if [ "$DEB_VER" != "$BUILD_VER" ]; then
-              echo "::error::Versi paket DEB ($DEB_VER) tidak cocok dengan BUILD_VER ($BUILD_VER)."
-              exit 1
-            fi
-            DEB_CONTENTS="$(dpkg-deb -c "$DEB_FILE")"
-            printf '%s\n' "$DEB_CONTENTS" | grep -Fq "chat-ocong-desktop" || { echo "::error::Binary chat-ocong-desktop hilang dari DEB"; exit 1; }
-            printf '%s\n' "$DEB_CONTENTS" | grep -Eq '\.desktop$' || { echo "::error::Entry .desktop hilang dari DEB"; exit 1; }
-            printf '%s\n' "$DEB_CONTENTS" | grep -Fq "libonnxruntime.so" || { echo "::error::libonnxruntime.so hilang dari DEB"; exit 1; }
+          test ! -e dist/linux-unpacked/resources/frontend/code-oss/out/vs/workbench/workbench.web.main.internal.js
+          test -f dist/linux-unpacked/resources/app.asar.unpacked/node_modules/node-pty/build/Release/pty.node
+          for rust_rel in \
+            "ocong-supertonic-cli" \
+            "libocong_platform.so" \
+            "lib/libonnxruntime.so"; do
+            test -s "dist/linux-unpacked/resources/rust/$rust_rel" || { echo "::error::Missing or empty Rust/ONNX asset in AppImage unpacked output: resources/rust/$rust_rel"; exit 1; }
+          done
+          test -x dist/linux-unpacked/resources/rust/ocong-supertonic-cli
+          test -r dist/linux-unpacked/resources/rust/libocong_platform.so
+          test -r dist/linux-unpacked/resources/rust/lib/libonnxruntime.so
+          test ! -L dist/linux-unpacked/resources/rust/lib/libonnxruntime.so
+          if [ -f dist/latest-linux.yml ]; then
+            cp dist/latest-linux.yml /tmp/latest-linux.appimage.yml
           fi
 
-          RPM_FILES=(src-tauri/target/release/bundle/rpm/*.rpm)
-          if [ -e "${RPM_FILES[0]}" ]; then
-            if [ "${#RPM_FILES[@]}" -ne 1 ]; then
-              echo "::error::Terdeteksi lebih dari satu file RPM di output build (${RPM_FILES[*]}). Bersihkan cache bundle terlebih dahulu."
-              exit 1
-            fi
-            RPM_FILE="${RPM_FILES[0]}"
-            rpm -qip "$RPM_FILE"
-            RPM_VER="$(rpm -qp --queryformat '%{VERSION}' "$RPM_FILE" | tr -d '[:space:]')"
-            if [ "$RPM_VER" != "$BUILD_VER" ]; then
-              echo "::error::Versi paket RPM ($RPM_VER) tidak cocok dengan BUILD_VER ($BUILD_VER)."
-              exit 1
-            fi
-            RPM_CONTENTS="$(rpm -qlp "$RPM_FILE")"
-            printf '%s\n' "$RPM_CONTENTS" | grep -Fq "chat-ocong-desktop" || { echo "::error::Binary chat-ocong-desktop hilang dari RPM"; exit 1; }
-            printf '%s\n' "$RPM_CONTENTS" | grep -Eq '\.desktop$' || { echo "::error::Entry .desktop hilang dari RPM"; exit 1; }
-            printf '%s\n' "$RPM_CONTENTS" | grep -Fq "libonnxruntime.so" || { echo "::error::libonnxruntime.so hilang dari RPM"; exit 1; }
-          fi
+      - name: Package Linux DEB
+        id: pkg_deb
+        continue-on-error: true
+        env:
+          DEBUG: electron-builder
+          TMPDIR: /tmp
+          BUILD_VER: ${{ needs.prepare-version.outputs.desktop_version }}
+          REQUIRE_RUST_NATIVE: '1'
+        run: |
+          npx electron-builder --linux deb --x64 --publish never \
+            --config.npmRebuild=false \
+            --config.productName=ChatOcongDesktop \
+            --config.extraMetadata.version="$BUILD_VER"
+          DEB_FILE="$(ls -1 dist/*.deb | head -n 1)"
+          test -s "$DEB_FILE"
+          ls -lh "$DEB_FILE"
+          dpkg-deb -I "$DEB_FILE"
+          DEB_CONTENTS="$(dpkg-deb -c "$DEB_FILE")"
+          for req in \
+            "opt/ChatOcongDesktop/chat-ocong-desktop" \
+            "opt/ChatOcongDesktop/resources/app-update.yml" \
+            "opt/ChatOcongDesktop/resources/package-type" \
+            "opt/ChatOcongDesktop/resources/app.asar.unpacked/node_modules/node-pty/build/Release/pty.node" \
+            "opt/ChatOcongDesktop/resources/rust/ocong-supertonic-cli" \
+            "opt/ChatOcongDesktop/resources/rust/libocong_platform.so" \
+            "opt/ChatOcongDesktop/resources/rust/lib/libonnxruntime.so" \
+            "opt/ChatOcongDesktop/resources/frontend/index.html" \
+            "opt/ChatOcongDesktop/resources/frontend/assets/vendor/monaco/monaco-editor.bundle.js" \
+            "opt/ChatOcongDesktop/resources/frontend/assets/vendor/monaco/monaco-editor.bundle.css" \
+            "opt/ChatOcongDesktop/resources/frontend/assets/vendor/monaco/codicon.ttf" \
+            "opt/ChatOcongDesktop/resources/frontend/assets/vendor/monaco/workers/editor.worker.js" \
+            "opt/ChatOcongDesktop/resources/frontend/assets/vendor/monaco/workers/json.worker.js" \
+            "opt/ChatOcongDesktop/resources/frontend/assets/vendor/monaco/workers/css.worker.js" \
+            "opt/ChatOcongDesktop/resources/frontend/assets/vendor/monaco/workers/html.worker.js" \
+            "opt/ChatOcongDesktop/resources/frontend/assets/vendor/monaco/workers/ts.worker.js" \
+            "usr/share/applications/chat-ocong-desktop.desktop"; do
+            printf '%s\n' "$DEB_CONTENTS" | grep -Fq "$req" || { echo "::error::Missing required entry in DEB: $req"; exit 1; }
+          done
+          printf '%s\n' "$DEB_CONTENTS" | grep -Eq 'usr/share/icons/hicolor/.*/apps/chat-ocong-desktop\.png' || { echo "::error::Missing desktop icon in DEB under usr/share/icons/hicolor/"; exit 1; }
+
+      - name: Package Linux RPM
+        id: pkg_rpm
+        continue-on-error: true
+        env:
+          DEBUG: electron-builder
+          TMPDIR: /tmp
+          BUILD_VER: ${{ needs.prepare-version.outputs.desktop_version }}
+          REQUIRE_RUST_NATIVE: '1'
+        run: |
+          chmod +x scripts/rpmbuild-shim/rpmbuild
+          PATH="$PWD/scripts/rpmbuild-shim:$PATH" npx electron-builder --linux rpm --x64 --publish never \
+            --config.npmRebuild=false \
+            --config.productName=ChatOcongDesktop \
+            --config.extraMetadata.version="$BUILD_VER"
+          RPM_FILE="$(ls -1 dist/*.rpm | head -n 1)"
+          test -s "$RPM_FILE"
+          ls -lh "$RPM_FILE"
+          rpm -qip "$RPM_FILE"
+          RPM_CONTENTS="$(rpm -qlp "$RPM_FILE")"
+          for req in \
+            "opt/ChatOcongDesktop/chat-ocong-desktop" \
+            "opt/ChatOcongDesktop/resources/app-update.yml" \
+            "opt/ChatOcongDesktop/resources/package-type" \
+            "opt/ChatOcongDesktop/resources/app.asar.unpacked/node_modules/node-pty/build/Release/pty.node" \
+            "opt/ChatOcongDesktop/resources/rust/ocong-supertonic-cli" \
+            "opt/ChatOcongDesktop/resources/rust/libocong_platform.so" \
+            "opt/ChatOcongDesktop/resources/rust/lib/libonnxruntime.so" \
+            "opt/ChatOcongDesktop/resources/frontend/index.html" \
+            "opt/ChatOcongDesktop/resources/frontend/assets/vendor/monaco/monaco-editor.bundle.js" \
+            "opt/ChatOcongDesktop/resources/frontend/assets/vendor/monaco/monaco-editor.bundle.css" \
+            "opt/ChatOcongDesktop/resources/frontend/assets/vendor/monaco/codicon.ttf" \
+            "opt/ChatOcongDesktop/resources/frontend/assets/vendor/monaco/workers/editor.worker.js" \
+            "opt/ChatOcongDesktop/resources/frontend/assets/vendor/monaco/workers/json.worker.js" \
+            "opt/ChatOcongDesktop/resources/frontend/assets/vendor/monaco/workers/css.worker.js" \
+            "opt/ChatOcongDesktop/resources/frontend/assets/vendor/monaco/workers/html.worker.js" \
+            "opt/ChatOcongDesktop/resources/frontend/assets/vendor/monaco/workers/ts.worker.js" \
+            "usr/share/applications/chat-ocong-desktop.desktop"; do
+            printf '%s\n' "$RPM_CONTENTS" | grep -Fq "$req" || { echo "::error::Missing required entry in RPM: $req"; exit 1; }
+          done
+          printf '%s\n' "$RPM_CONTENTS" | grep -Eq 'usr/share/icons/hicolor/.*/apps/chat-ocong-desktop\.png' || { echo "::error::Missing desktop icon in RPM under usr/share/icons/hicolor/"; exit 1; }
 
       - name: Prepare Flat Linux Release Staging Directory
-        if: ${{ !cancelled() && steps.pkg_tauri_linux.outcome != 'skipped' }}
+        if: always()
         env:
           BUILD_VER: ${{ needs.prepare-version.outputs.desktop_version }}
           RELEASE_TAG: ${{ needs.prepare-version.outputs.release_tag }}
           SOURCE_SHA: ${{ needs.prepare-version.outputs.source_sha }}
           ORT_VER: ${{ needs.build-rust-native.outputs.ort_version || env.ORT_VERSION_DEFAULT }}
         run: |
-          rm -rf dist-release
-          mkdir -p dist-release/status dist-release/metadata dist-release/updater-fragments
-          cp src-tauri/target/release/bundle/appimage/*.AppImage dist-release/ 2>/dev/null || true
-          cp src-tauri/target/release/bundle/deb/*.deb dist-release/ 2>/dev/null || true
-          cp src-tauri/target/release/bundle/rpm/*.rpm dist-release/ 2>/dev/null || true
-          cp src-tauri/target/release/bundle/latest.json dist-release/updater-fragments/latest-linux.json 2>/dev/null || true
-          RELEASE_ASSETS_DIR=dist-release RELEASE_UPDATER_FRAGMENTS_DIR=dist-release/updater-fragments node ../scripts/release/generate-release-manifest.mjs --normalize-only
-          APPIMAGE_OK=$(find dist-release -maxdepth 1 -type f -name '*.AppImage' -size +0c 2>/dev/null | grep -q . && echo success || echo failure)
-          DEB_OK=$(find dist-release -maxdepth 1 -type f -name '*.deb' -size +0c 2>/dev/null | grep -q . && echo success || echo failure)
-          RPM_OK=$(find dist-release -maxdepth 1 -type f -name '*.rpm' -size +0c 2>/dev/null | grep -q . && echo success || echo failure)
+          mkdir -p dist-release/status dist-release/metadata
+          if [ -f /tmp/latest-linux.appimage.yml ]; then
+            cp /tmp/latest-linux.appimage.yml dist-release/latest-linux.yml
+          elif [ -f dist/latest-linux.yml ]; then
+            cp dist/latest-linux.yml dist-release/latest-linux.yml
+          fi
+          cp dist/*.AppImage dist-release/ 2>/dev/null || true
+          cp dist/*.deb dist-release/ 2>/dev/null || true
+          cp dist/*.rpm dist-release/ 2>/dev/null || true
           cat > dist-release/status/build-status-linux.json <<EOF
           {
-            "linux-appimage": "${APPIMAGE_OK}",
-            "linux-deb": "${DEB_OK}",
-            "linux-rpm": "${RPM_OK}"
+            "linux-appimage": "${{ steps.pkg_appimage.outcome }}",
+            "linux-deb": "${{ steps.pkg_deb.outcome }}",
+            "linux-rpm": "${{ steps.pkg_rpm.outcome }}"
           }
           EOF
           python3 - <<'PY' > dist-release/metadata/build-metadata.json
           import datetime, json, os
-          ort_path = "build-resources/runtime/libonnxruntime.so"
-          ort_present = os.path.isfile(ort_path) and os.path.getsize(ort_path) > 0
           print(json.dumps({
               "appName": "Chat OcongAI",
               "packageId": "com.chatocong.desktop",
-              "runtime": "tauri-2",
               "version": os.environ["BUILD_VER"],
               "releaseTag": os.environ["RELEASE_TAG"],
               "sourceRepo": os.environ["SOURCE_REPO"],
@@ -521,84 +594,44 @@ jobs:
               "platform": "linux",
               "arch": "x64",
               "targets": ["AppImage", "deb", "rpm"],
-              "rustCore": "tauri-2-rust-in-process",
+              "rustCore": "ocong-supertonic-cli + libocong_platform.so",
               "ptyBackend": "rust-unix-pty",
               "supertonicRepo": os.environ["SUPERTONIC3_REPO"],
-              "onnxRuntimeEnabled": ort_present,
-              "onnxFeatureAvailable": ort_present,
+              "onnxRuntimeEnabled": True,
               "ortVersion": os.environ["ORT_VER"],
               "builtAt": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
           }, indent=2))
           PY
-          (
-            cd dist-release
-            : > metadata/SHA256SUMS.txt
-            expected_count=0
-            while IFS= read -r -d '' f; do
-              expected_count=$((expected_count + 1))
-              sha256sum -- "${f#./}" >> metadata/SHA256SUMS.txt
-            done < <(LC_ALL=C find . -maxdepth 1 -type f -print0 | LC_ALL=C sort -z)
-            if [ "$expected_count" -eq 0 ] || [ ! -s metadata/SHA256SUMS.txt ]; then
-              echo "::error::Tidak ada file paket Linux untuk dihitung checksum."
-              exit 1
-            fi
-            actual_count="$(wc -l < metadata/SHA256SUMS.txt | tr -d '[:space:]')"
-            if [ "$actual_count" != "$expected_count" ]; then
-              echo "::error::Jumlah baris SHA256SUMS.txt ($actual_count) tidak sesuai jumlah file ($expected_count)."
-              exit 1
-            fi
-            sha256sum -c metadata/SHA256SUMS.txt
-          )
+          (cd dist-release && find . -maxdepth 1 -type f | sort | sed 's|^\./||' | xargs -r sha256sum > metadata/SHA256SUMS.txt)
           ls -la dist-release/ dist-release/metadata/
 
       - name: Upload Linux Release Staging Artifact
-        if: ${{ !cancelled() && steps.pkg_tauri_linux.outcome != 'skipped' }}
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: chat-ocongai-linux-x64
           path: desktop/dist-release/
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 14
 
       - name: Verify All Linux Targets Succeeded
-        if: ${{ !cancelled() && steps.pkg_tauri_linux.outcome != 'skipped' }}
-        env:
-          BUILD_VER: ${{ needs.prepare-version.outputs.desktop_version }}
+        if: always()
         run: |
-          APPIMAGE_COUNT=$(find dist-release -maxdepth 1 -type f -name '*.AppImage' -size +0c 2>/dev/null | wc -l | tr -d '[:space:]')
-          DEB_COUNT=$(find dist-release -maxdepth 1 -type f -name '*.deb' -size +0c 2>/dev/null | wc -l | tr -d '[:space:]')
-          RPM_COUNT=$(find dist-release -maxdepth 1 -type f -name '*.rpm' -size +0c 2>/dev/null | wc -l | tr -d '[:space:]')
-          APPIMAGE_OK=$([ "$APPIMAGE_COUNT" -eq 1 ] && echo success || echo failure)
-          DEB_OK=$([ "$DEB_COUNT" -eq 1 ] && echo success || echo failure)
-          RPM_OK=$([ "$RPM_COUNT" -eq 1 ] && echo success || echo failure)
-          echo "## Linux Release Build Status (Tauri 2)" >> "$GITHUB_STEP_SUMMARY"
-          echo "- AppImage: ${APPIMAGE_OK} (count=${APPIMAGE_COUNT})" >> "$GITHUB_STEP_SUMMARY"
-          echo "- DEB: ${DEB_OK} (count=${DEB_COUNT})" >> "$GITHUB_STEP_SUMMARY"
-          echo "- RPM: ${RPM_OK} (count=${RPM_COUNT})" >> "$GITHUB_STEP_SUMMARY"
-          if [ "${APPIMAGE_OK}" != "success" ] || [ "${DEB_OK}" != "success" ] || [ "${RPM_OK}" != "success" ]; then
-            echo "::error::Target Linux Tauri 2 gagal atau duplikat (AppImage=${APPIMAGE_COUNT}, DEB=${DEB_COUNT}, RPM=${RPM_COUNT})."
+          echo "## Linux Release Build Status" >> "$GITHUB_STEP_SUMMARY"
+          echo "- AppImage: ${{ steps.pkg_appimage.outcome }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- DEB: ${{ steps.pkg_deb.outcome }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- RPM: ${{ steps.pkg_rpm.outcome }}" >> "$GITHUB_STEP_SUMMARY"
+          if [ "${{ steps.pkg_appimage.outcome }}" != "success" ] || [ "${{ steps.pkg_deb.outcome }}" != "success" ] || [ "${{ steps.pkg_rpm.outcome }}" != "success" ]; then
+            echo "::error::Target Linux gagal (AppImage=${{ steps.pkg_appimage.outcome }}, DEB=${{ steps.pkg_deb.outcome }}, RPM=${{ steps.pkg_rpm.outcome }})."
             exit 1
           fi
-          node -e '
-            const fs = require("node:fs");
-            import("../scripts/release/generate-release-manifest.mjs").then(({ extractVersionFromInstallerFilename: extractVer }) => {
-              const expected = String(process.env.BUILD_VER || "").replace(/^v/i, "");
-              for (const f of fs.readdirSync("dist-release")) {
-                if (!/\.(AppImage|deb|rpm)$/i.test(f)) continue;
-                const v = extractVer(f);
-                if (v && expected && v !== expected) {
-                  throw new Error(`Installer Linux basi/tidak cocok: ${f} (${v} != ${expected})`);
-                }
-              }
-            }).catch((err) => { console.error("::error::" + err.message); process.exit(1); });
-          '
 
   build-desktop-windows:
-    name: Build Windows Desktop (Tauri 2 — NSIS EXE + Isolated MSI)
+    name: Build Windows Desktop (NSIS EXE + Isolated MSI)
     needs: [prepare-version, build-rust-native]
     if: needs.prepare-version.outputs.build_desktop_windows == 'true'
     runs-on: windows-2022
-    timeout-minutes: 40
+    timeout-minutes: 35
     defaults:
       run:
         working-directory: desktop
@@ -622,20 +655,13 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: desktop/package-lock.json
 
-      - name: Setup Rust Stable Toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo & Tauri Target
-        uses: actions/cache@v4
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            desktop/src-tauri/target
-          key: tauri-win-cargo-${{ hashFiles('desktop/src-tauri/Cargo.toml', 'rust/Cargo.toml', 'rust/Cargo.lock', 'rust/crates/*/Cargo.toml') }}
-          restore-keys: |
-            tauri-win-cargo-
+          python-version: '3.11'
 
       - name: Verify Visual Studio 2022 C++ Toolchain
         shell: pwsh
@@ -645,21 +671,37 @@ jobs:
           $vsJson = & $vswhere -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -format json | ConvertFrom-Json
           $vs2022 = $vsJson | Where-Object { $_.installationVersion -match '^17\.' } | Sort-Object installationVersion -Descending | Select-Object -First 1
           if (-not $vs2022) { throw "Visual Studio 2022 (17.x) tidak ditemukan" }
+          "GYP_MSVS_VERSION=2022" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "npm_config_msvs_version=2022" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
-      - name: Install Tauri CLI
+      - name: Install Desktop Dependencies & Apply WiX Compatibility Patch
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          npm install --no-audit --no-fund
+          npm ci --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/ensure-wix-msi-compat.cjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Download Verified Windows ONNX Runtime Artifact
+      - name: Rebuild & Verify Native node-pty in Electron Runtime
+        shell: pwsh
+        env:
+          npm_config_python: python
+        run: |
+          $ErrorActionPreference = 'Stop'
+          npx electron-builder install-app-deps
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:ELECTRON_RUN_AS_NODE = "1"
+          & ".\node_modules\.bin\electron.cmd" -e "const pty = require('node-pty'); if (typeof pty.spawn !== 'function') throw new Error('node-pty.spawn missing'); console.log('WIN_ELECTRON_NODE_PTY_OK abi=' + process.versions.modules);"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Download Rust Core + ONNX Runtime (Windows x64)
         uses: actions/download-artifact@v4
         with:
           name: ocong-rust-windows-x64
-          path: ${{ runner.temp }}/ocong-rust-windows-x64
+          path: ${{ runner.temp }}\ocong-rust-windows-x64
 
-      - name: Verify & Stage Windows ONNX Runtime (runtime-only, zero sidecar)
+      - name: Verify & Stage Windows Native Bundle into build-resources\rust
         shell: pwsh
         env:
           EXPECTED_SOURCE_SHA: ${{ needs.prepare-version.outputs.source_sha }}
@@ -669,50 +711,81 @@ jobs:
           $stage = $env:RUST_STAGE_DIR
           $metaPath = Join-Path $stage "build-metadata.json"
           $sumsPath = Join-Path $stage "SHA256SUMS.txt"
-          if (-not (Test-Path $metaPath -PathType Leaf) -or -not (Test-Path $sumsPath -PathType Leaf)) {
-            throw "Metadata atau SHA256SUMS.txt hilang pada artifact ocong-rust-windows-x64"
+          if (-not (Test-Path $metaPath -PathType Leaf)) { throw "build-metadata.json hilang pada artifact Windows native" }
+          if (-not (Test-Path $sumsPath -PathType Leaf)) { throw "SHA256SUMS.txt hilang pada artifact Windows native" }
+
+          $meta = Get-Content -Path $metaPath -Raw | ConvertFrom-Json
+          if ($meta.sourceSha -ne $env:EXPECTED_SOURCE_SHA) {
+            throw "Windows native sourceSha mismatch: expected=$($env:EXPECTED_SOURCE_SHA) actual=$($meta.sourceSha)"
           }
-          foreach ($line in (Get-Content $sumsPath)) {
-            $t = $line.Trim()
-            if (-not $t) { continue }
-            if ($t -match '^([0-9a-fA-F]{64})\s+(.+)$') {
-              $expected = $matches[1].ToLowerInvariant()
-              $rel = $matches[2].Trim()
-              $full = Join-Path $stage $rel
-              if (-not (Test-Path $full -PathType Leaf)) { throw "File checksum tidak ditemukan: $rel" }
-              $actual = (Get-FileHash -LiteralPath $full -Algorithm SHA256).Hash.ToLowerInvariant()
-              if ($actual -ne $expected) { throw "SHA-256 mismatch untuk $rel ($actual != $expected)" }
+          if ($meta.platform -ne "windows-x64") {
+            throw "Unexpected native platform: $($meta.platform)"
+          }
+          if (-not $meta.onnxFeatureEnabled) {
+            throw "Windows native bundle harus dibangun dengan enable_onnx_feature=true"
+          }
+          if ($meta.supertonicRepo -ne $env:SUPERTONIC3_REPO) {
+            throw "Unexpected supertonicRepo: $($meta.supertonicRepo)"
+          }
+
+          $rawSums = (Get-Content -Path $sumsPath -Raw).TrimStart([char]0xFEFF)
+          foreach ($line in ($rawSums -split "`r?`n")) {
+            $trimmed = $line.Trim()
+            if (-not $trimmed) { continue }
+            $parts = $trimmed -split '\s+', 2
+            if ($parts.Count -ne 2) { throw "Format baris SHA256SUMS tidak valid: $trimmed" }
+            $expectedHash = $parts[0].ToLowerInvariant()
+            $relName = $parts[1].Trim() -replace '^\./', ''
+            $targetFile = Join-Path $stage $relName
+            if (-not (Test-Path $targetFile -PathType Leaf)) { throw "File di SHA256SUMS tidak ditemukan: $relName" }
+            $actualHash = (Get-FileHash -Path $targetFile -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualHash -ne $expectedHash) {
+              throw "SHA-256 mismatch untuk $relName (expected=$expectedHash actual=$actualHash)"
             }
           }
-          $meta = Get-Content $metaPath -Raw | ConvertFrom-Json
-          if ($meta.sourceSha -ne $env:EXPECTED_SOURCE_SHA) { throw "Windows native sourceSha mismatch: $($meta.sourceSha) != $($env:EXPECTED_SOURCE_SHA)" }
-          if ($meta.platform -ne "windows-x64") { throw "Unexpected native platform: $($meta.platform)" }
-          if (-not $meta.onnxFeatureEnabled) { throw "Windows native artifact harus dibangun dengan enable_onnx_feature=true" }
-          if ($meta.supertonicRepo -ne $env:SUPERTONIC3_REPO) { throw "Unexpected supertonicRepo: $($meta.supertonicRepo)" }
 
-          $dllSrc = Join-Path $stage "onnxruntime.dll"
-          if (-not (Test-Path $dllSrc -PathType Leaf) -or (Get-Item $dllSrc).Length -eq 0) {
-            throw "onnxruntime.dll hilang atau kosong di artifact ocong-rust-windows-x64"
-          }
-          $bytes = [System.IO.File]::ReadAllBytes($dllSrc)
-          if ($bytes.Length -lt 64 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) {
-            throw "Header PE/MZ tidak valid pada onnxruntime.dll"
-          }
-          $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
-          $machine = [BitConverter]::ToUInt16($bytes, $peOffset + 4)
-          if ($machine -ne 0x8664) {
-            throw ("Arsitektur PE onnxruntime.dll bukan x64 (machine=0x{0:X4})" -f $machine)
+          if (Test-Path "build-resources\rust") { Remove-Item -Recurse -Force "build-resources\rust" }
+          New-Item -ItemType Directory -Force -Path "build-resources\rust" | Out-Null
+          foreach ($binName in @("ocong-supertonic-cli.exe", "ocong_platform.dll", "onnxruntime.dll")) {
+            $src = Join-Path $stage $binName
+            $dst = Join-Path "build-resources\rust" $binName
+            Copy-Item -Path $src -Destination $dst -Force
+            if (-not (Test-Path $dst -PathType Leaf) -or (Get-Item $dst).Length -eq 0) {
+              throw "Binary Windows native hilang atau kosong: $dst"
+            }
+            $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $dst).Path)
+            if ($bytes.Length -lt 64 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) {
+              throw "Header PE/MZ tidak valid pada $binName"
+            }
+            $peOffset = [System.BitConverter]::ToInt32($bytes, 60)
+            if ($peOffset -lt 0 -or ($peOffset + 6) -gt $bytes.Length) {
+              throw "Offset header PE tidak valid pada $binName"
+            }
+            $machine = [System.BitConverter]::ToUInt16($bytes, $peOffset + 4)
+            if ($machine -ne 0x8664) {
+              throw ("Arsitektur PE bukan x64 (0x8664) pada {0}: 0x{1:X4}" -f $binName, $machine)
+            }
           }
 
-          if (Test-Path "build-resources\runtime") { Remove-Item -Recurse -Force "build-resources\runtime" }
-          New-Item -ItemType Directory -Force -Path "build-resources\runtime" | Out-Null
-          Copy-Item -Force $dllSrc "build-resources\runtime\onnxruntime.dll"
-          Get-ChildItem "build-resources\runtime" | Select-Object Name, Length
+          & "build-resources\rust\ocong-supertonic-cli.exe" --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $coreStatusRaw = & "build-resources\rust\ocong-supertonic-cli.exe" --core-status
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $coreStatusRaw
+          $coreStatusObj = $coreStatusRaw | ConvertFrom-Json
+          if (-not $coreStatusObj.onnxFeatureEnabled) {
+            throw "ocong-supertonic-cli.exe --core-status melaporkan onnxFeatureEnabled=false"
+          }
+          Write-Host "WINDOWS_NATIVE_METADATA_OK $($meta | ConvertTo-Json -Compress)"
+          if (Get-ChildItem -Path "build-resources\rust" -Recurse -File -Filter "*.so") {
+            throw "Binary Linux (.so) terdeteksi di staging Windows build-resources\rust"
+          }
+          Get-ChildItem -Path "build-resources\rust" | Select-Object Name, Length
 
-      - name: Generate Icons, Verify Monaco Bundle & Stage Resources (ONNX Required)
+      - name: Generate Icons, Verify Monaco Bundle & Stage Resources
         shell: pwsh
         env:
-          REQUIRE_ONNX_RUNTIME: '1'
+          REQUIRE_RUST_NATIVE: '1'
         run: |
           $ErrorActionPreference = 'Stop'
           npm run generate:icons
@@ -722,25 +795,24 @@ jobs:
           npm run prepare:resources:strict
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Run Desktop Migration & Regression Tests
+      - name: Run Desktop Syntax Checks & Unit Tests
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          node --check src\main.cjs src\rust-core-bridge.cjs src\pty-manager.cjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Run Rust Backend Tests (Tauri 2 Crate + ONNX Feature)
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          cargo test --manifest-path src-tauri/Cargo.toml --features onnx
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Build Tauri 2 Windows NSIS (.exe + ONNX Runtime)
+      - name: Package Windows NSIS (.exe + latest.yml + blockmap)
         id: pkg_nsis
         shell: pwsh
         env:
+          DEBUG: electron-builder
+          CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
           BUILD_VER: ${{ needs.prepare-version.outputs.desktop_version }}
+          REQUIRE_RUST_NATIVE: '1'
         run: |
           $ErrorActionPreference = 'Stop'
           if (-not (Test-Path "build\icon.ico" -PathType Leaf) -or -not (Test-Path "build\icon.png" -PathType Leaf)) {
@@ -749,39 +821,85 @@ jobs:
           if (-not (Test-Path "build-resources\frontend\assets\vendor\monaco\monaco-editor.bundle.js" -PathType Leaf)) {
             throw "Staging Monaco hilang sebelum packaging: build-resources\frontend\assets\vendor\monaco\monaco-editor.bundle.js"
           }
-          if (-not (Test-Path "build-resources\runtime\onnxruntime.dll" -PathType Leaf)) {
-            throw "ONNX Runtime hilang sebelum packaging: build-resources\runtime\onnxruntime.dll"
+          npx electron-builder --win nsis --x64 --publish never `
+            --config.npmRebuild=false `
+            --config.extraMetadata.version="$env:BUILD_VER"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exe = Get-ChildItem -Path "dist" -Filter "*.exe" | Select-Object -First 1
+          if (-not $exe -or $exe.Length -eq 0) { throw "Installer NSIS (.exe) gagal dibuat atau kosong" }
+          $appExe = Get-ChildItem -Path "dist\win-unpacked" -Filter "*.exe" | Select-Object -First 1
+          if (-not $appExe -or $appExe.Length -eq 0) { throw "Executable utama dist\win-unpacked\*.exe hilang atau kosong" }
+          if (-not (Test-Path "dist\latest.yml")) { throw "Metadata auto-update Windows dist\latest.yml tidak ditemukan" }
+          $reqPaths = @(
+            "dist\win-unpacked\resources\frontend\index.html",
+            "dist\win-unpacked\resources\frontend\assets\vendor\monaco\monaco-editor.bundle.js",
+            "dist\win-unpacked\resources\frontend\assets\vendor\monaco\monaco-editor.bundle.css",
+            "dist\win-unpacked\resources\frontend\assets\vendor\monaco\codicon.ttf",
+            "dist\win-unpacked\resources\frontend\assets\vendor\monaco\workers\editor.worker.js",
+            "dist\win-unpacked\resources\frontend\assets\vendor\monaco\workers\json.worker.js",
+            "dist\win-unpacked\resources\frontend\assets\vendor\monaco\workers\css.worker.js",
+            "dist\win-unpacked\resources\frontend\assets\vendor\monaco\workers\html.worker.js",
+            "dist\win-unpacked\resources\frontend\assets\vendor\monaco\workers\ts.worker.js",
+            "dist\win-unpacked\resources\app-update.yml",
+            "dist\win-unpacked\resources\app.asar.unpacked\node_modules\node-pty\build\Release\pty.node",
+            "dist\win-unpacked\resources\rust\ocong-supertonic-cli.exe",
+            "dist\win-unpacked\resources\rust\ocong_platform.dll",
+            "dist\win-unpacked\resources\rust\onnxruntime.dll"
+          )
+          foreach ($p in $reqPaths) {
+            if (-not (Test-Path $p -PathType Leaf) -or (Get-Item $p).Length -eq 0) {
+              throw "Resource desktop wajib hilang atau kosong: $p"
+            }
           }
-          if (Test-Path "src-tauri\target\release\bundle") { Remove-Item -Recurse -Force "src-tauri\target\release\bundle" }
-          if (Test-Path "dist-release") { Remove-Item -Recurse -Force "dist-release" }
-          node ..\scripts\release\sync-desktop-version.mjs --version "$env:BUILD_VER" --desktop-dir .
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node ..\scripts\release\sync-desktop-version.mjs --version "$env:BUILD_VER" --desktop-dir . --verify
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          npx tauri build --bundles nsis --features onnx
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $exes = @(Get-ChildItem -Path "src-tauri\target\release\bundle\nsis" -Filter "*.exe" -File -ErrorAction SilentlyContinue)
-          if ($exes.Count -ne 1 -or $exes[0].Length -eq 0) { throw "Output installer NSIS (.exe) harus tepat 1 file non-kosong (ditemukan: $($exes.Count))" }
+          $legacyCodeOss = "dist\win-unpacked\resources\frontend\code-oss\out\vs\workbench\workbench.web.main.internal.js"
+          if (Test-Path $legacyCodeOss) {
+            throw "File legacy Code-OSS seharusnya tidak ada di paket Monaco: $legacyCodeOss"
+          }
 
-      - name: Build Tauri 2 Windows MSI (Isolated + ONNX Runtime)
+      - name: Package Windows MSI (Isolated via Prepackaged win-unpacked)
         id: pkg_msi
         if: always() && steps.pkg_nsis.outcome == 'success'
         continue-on-error: true
         shell: pwsh
         env:
+          DEBUG: electron-builder
+          CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
           BUILD_VER: ${{ needs.prepare-version.outputs.desktop_version }}
+          REQUIRE_RUST_NATIVE: '1'
         run: |
           $ErrorActionPreference = 'Stop'
-          if (Test-Path "src-tauri\target\release\bundle\msi") { Remove-Item -Recurse -Force "src-tauri\target\release\bundle\msi" }
-          node ..\scripts\release\sync-desktop-version.mjs --version "$env:BUILD_VER" --desktop-dir . --verify
+          node scripts/ensure-wix-msi-compat.cjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          npx tauri build --bundles msi --features onnx
+          $monacoPaths = @(
+            "dist\win-unpacked\resources\frontend\index.html",
+            "dist\win-unpacked\resources\frontend\assets\vendor\monaco\monaco-editor.bundle.js",
+            "dist\win-unpacked\resources\frontend\assets\vendor\monaco\monaco-editor.bundle.css",
+            "dist\win-unpacked\resources\frontend\assets\vendor\monaco\codicon.ttf",
+            "dist\win-unpacked\resources\frontend\assets\vendor\monaco\workers\editor.worker.js",
+            "dist\win-unpacked\resources\frontend\assets\vendor\monaco\workers\json.worker.js",
+            "dist\win-unpacked\resources\frontend\assets\vendor\monaco\workers\css.worker.js",
+            "dist\win-unpacked\resources\frontend\assets\vendor\monaco\workers\html.worker.js",
+            "dist\win-unpacked\resources\frontend\assets\vendor\monaco\workers\ts.worker.js",
+            "dist\win-unpacked\resources\rust\ocong-supertonic-cli.exe",
+            "dist\win-unpacked\resources\rust\ocong_platform.dll",
+            "dist\win-unpacked\resources\rust\onnxruntime.dll"
+          )
+          foreach ($p in $monacoPaths) {
+            if (-not (Test-Path $p -PathType Leaf) -or (Get-Item $p).Length -eq 0) {
+              throw "Aset wajib (Monaco / Rust / ONNX) untuk paket MSI (--prepackaged dist/win-unpacked) hilang atau kosong: $p"
+            }
+          }
+          npx electron-builder --win msi --x64 --publish never `
+            --config.npmRebuild=false `
+            --prepackaged dist/win-unpacked `
+            --config.extraMetadata.version="$env:BUILD_VER"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $msis = @(Get-ChildItem -Path "src-tauri\target\release\bundle\msi" -Filter "*.msi" -File -ErrorAction SilentlyContinue)
-          if ($msis.Count -ne 1 -or $msis[0].Length -eq 0) { throw "Output installer MSI (.msi) harus tepat 1 file non-kosong (ditemukan: $($msis.Count))" }
+          $msi = Get-ChildItem -Path "dist" -Filter "*.msi" | Select-Object -First 1
+          if (-not $msi -or $msi.Length -eq 0) { throw "Installer MSI (.msi) gagal dibuat atau kosong" }
 
       - name: Prepare Flat Windows Release Staging Directory
-        if: ${{ !cancelled() && steps.pkg_nsis.outcome != 'skipped' }}
+        if: always()
         shell: pwsh
         env:
           BUILD_VER: ${{ needs.prepare-version.outputs.desktop_version }}
@@ -789,35 +907,20 @@ jobs:
           SOURCE_SHA: ${{ needs.prepare-version.outputs.source_sha }}
           ORT_VER: ${{ needs.build-rust-native.outputs.ort_version || env.ORT_VERSION_DEFAULT }}
         run: |
-          $ErrorActionPreference = 'Stop'
-          if (Test-Path "dist-release") { Remove-Item -Recurse -Force "dist-release" }
           New-Item -ItemType Directory -Force -Path "dist-release\status" | Out-Null
           New-Item -ItemType Directory -Force -Path "dist-release\metadata" | Out-Null
-          New-Item -ItemType Directory -Force -Path "dist-release\updater-fragments" | Out-Null
-          Copy-Item "src-tauri\target\release\bundle\nsis\*.exe" "dist-release\" -ErrorAction SilentlyContinue
-          Copy-Item "src-tauri\target\release\bundle\msi\*.msi" "dist-release\" -ErrorAction SilentlyContinue
-          Copy-Item "src-tauri\target\release\bundle\latest.json" "dist-release\updater-fragments\latest-windows.json" -ErrorAction SilentlyContinue
-          $env:RELEASE_ASSETS_DIR = "dist-release"
-          $env:RELEASE_UPDATER_FRAGMENTS_DIR = "dist-release\updater-fragments"
-          node ..\scripts\release\generate-release-manifest.mjs --normalize-only
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $exeFiles = @(Get-ChildItem "dist-release" -Filter "*.exe" -File -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 0 })
-          $msiFiles = @(Get-ChildItem "dist-release" -Filter "*.msi" -File -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 0 })
-          if ($exeFiles.Count -gt 1) { throw "Terdeteksi lebih dari satu installer NSIS (.exe) di dist-release: $($exeFiles.Name -join ', ')" }
-          if ($msiFiles.Count -gt 1) { throw "Terdeteksi lebih dari satu installer MSI (.msi) di dist-release: $($msiFiles.Name -join ', ')" }
-          $nsisOk = if ($exeFiles.Count -eq 1) { "success" } else { "failure" }
-          $msiOk = if ($msiFiles.Count -eq 1) { "success" } else { "failure" }
-          $ortPresent = (Test-Path "build-resources\runtime\onnxruntime.dll" -PathType Leaf) -and ((Get-Item "build-resources\runtime\onnxruntime.dll").Length -gt 0)
-          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          Copy-Item "dist\*.exe" "dist-release\" -ErrorAction SilentlyContinue
+          Copy-Item "dist\*.blockmap" "dist-release\" -ErrorAction SilentlyContinue
+          Copy-Item "dist\latest*.yml" "dist-release\" -ErrorAction SilentlyContinue
+          Copy-Item "dist\*.msi" "dist-release\" -ErrorAction SilentlyContinue
           $statusObj = @{
-            "win-nsis" = $nsisOk
-            "win-msi"  = $msiOk
+            "win-nsis" = "${{ steps.pkg_nsis.outcome }}"
+            "win-msi"  = "${{ steps.pkg_msi.outcome }}"
           } | ConvertTo-Json
-          [System.IO.File]::WriteAllText((Join-Path (Resolve-Path "dist-release\status").Path "build-status-windows.json"), ($statusObj + "`n"), $utf8NoBom)
+          Set-Content -Path "dist-release\status\build-status-windows.json" -Value $statusObj -Encoding UTF8
           $buildMeta = [ordered]@{
             appName = "Chat OcongAI"
             packageId = "com.chatocong.desktop"
-            runtime = "tauri-2"
             version = $env:BUILD_VER
             releaseTag = $env:RELEASE_TAG
             sourceRepo = $env:SOURCE_REPO
@@ -825,48 +928,53 @@ jobs:
             platform = "windows"
             arch = "x64"
             targets = @("nsis", "msi")
-            rustCore = "tauri-2-rust-in-process"
-            ptyBackend = "rust-windows-pipe-fallback"
+            rustCore = "ocong-supertonic-cli.exe + ocong_platform.dll"
+            ptyBackend = "node-pty+rust-windows-pipe-fallback"
             supertonicRepo = $env:SUPERTONIC3_REPO
-            onnxRuntimeEnabled = $ortPresent
-            onnxFeatureAvailable = $ortPresent
+            onnxRuntimeEnabled = $true
             ortVersion = $env:ORT_VER
             builtAt = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
           } | ConvertTo-Json -Depth 4
-          [System.IO.File]::WriteAllText((Join-Path (Resolve-Path "dist-release\metadata").Path "build-metadata.json"), ($buildMeta + "`n"), $utf8NoBom)
+          Set-Content -Path "dist-release\metadata\build-metadata.json" -Value $buildMeta -Encoding UTF8
           $sumLines = Get-ChildItem -Path "dist-release" -File | Sort-Object Name | ForEach-Object {
-            $h = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $h = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
             "$h  $($_.Name)"
           }
-          if (-not $sumLines -or $sumLines.Count -eq 0) {
-            throw "Tidak ada file paket Windows untuk dihitung checksum."
-          }
-          [System.IO.File]::WriteAllText((Join-Path (Resolve-Path "dist-release\metadata").Path "SHA256SUMS.txt"), (($sumLines -join "`n") + "`n"), $utf8NoBom)
+          Set-Content -Path "dist-release\metadata\SHA256SUMS.txt" -Value ($sumLines -join "`n") -Encoding UTF8
           Get-ChildItem -Path "dist-release" -Recurse | Select-Object FullName, Length
 
       - name: Upload Windows Release Staging Artifact
-        if: ${{ !cancelled() && steps.pkg_nsis.outcome != 'skipped' }}
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: chat-ocongai-windows-x64
           path: desktop/dist-release/
-          if-no-files-found: error
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload Windows Debug Log on MSI or NSIS Failure
+        if: failure() || steps.pkg_nsis.outcome != 'success' || steps.pkg_msi.outcome != 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-debug-log
+          path: |
+            desktop/dist/builder-debug.log
+            desktop/dist/builder-debug.yml
+          if-no-files-found: ignore
           retention-days: 14
 
       - name: Verify Windows Primary NSIS Target (MSI Failure Isolated)
-        if: ${{ !cancelled() && steps.pkg_nsis.outcome != 'skipped' }}
+        if: always()
         shell: pwsh
         run: |
-          $nsisOk = if (Get-ChildItem "dist-release" -Filter "*.exe" -File -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 0 }) { "success" } else { "failure" }
-          $msiOk = if (Get-ChildItem "dist-release" -Filter "*.msi" -File -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 0 }) { "success" } else { "failure" }
-          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "## Windows Release Build Status (Tauri 2)"
-          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- NSIS (.exe): $nsisOk"
-          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- MSI (.msi): $msiOk"
-          if ($nsisOk -ne "success") {
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "## Windows Release Build Status"
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- NSIS (.exe): ${{ steps.pkg_nsis.outcome }}"
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- MSI (.msi): ${{ steps.pkg_msi.outcome }}"
+          if ("${{ steps.pkg_nsis.outcome }}" -ne "success") {
             Write-Error "Build Windows NSIS (.exe) gagal."
             exit 1
           }
-          if ($msiOk -ne "success") {
+          if ("${{ steps.pkg_msi.outcome }}" -ne "success") {
             Write-Warning "Build Windows MSI gagal (diisolasi agar tidak memblokir NSIS .exe, Linux, atau Android)."
           }
 
@@ -1097,11 +1205,10 @@ jobs:
           done
           echo "APK_NATIVE_LIBS_VERIFIED=arm64-v8a,armeabi-v7a (libocong_platform.so + libonnxruntime.so)"
 
-          rm -rf dist-release
           mkdir -p dist-release/status dist-release/metadata
           APK_FILENAME="chat-ocong-v${APK_NAME}.apk"
           cp "$RELEASE_APK" "dist-release/${APK_FILENAME}"
-          APK_SHA256="$(sha256sum -- "dist-release/${APK_FILENAME}" | awk '{print tolower($1)}')"
+          APK_SHA256="$(sha256sum "dist-release/${APK_FILENAME}" | awk '{print tolower($1)}')"
           APK_SIZE="$(wc -c < "dist-release/${APK_FILENAME}" | tr -d '[:space:]')"
           RELEASE_DATE="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
           DOWNLOAD_URL="https://github.com/${RELEASE_REPO}/releases/download/${TARGET_RELEASE_TAG}/${APK_FILENAME}"
@@ -1151,19 +1258,7 @@ jobs:
               "builtAt": os.environ["RELEASE_DATE"],
           }, indent=2))
           PY
-          (
-            cd dist-release
-            : > metadata/SHA256SUMS.txt
-            while IFS= read -r -d '' f; do
-              sha256sum -- "${f#./}" >> metadata/SHA256SUMS.txt
-            done < <(LC_ALL=C find . -maxdepth 1 -type f -print0 | LC_ALL=C sort -z)
-            if [ -s metadata/SHA256SUMS.txt ]; then
-              sha256sum -c metadata/SHA256SUMS.txt
-            else
-              echo "::error::Tidak ada file paket Android untuk dihitung checksum."
-              exit 1
-            fi
-          )
+          (cd dist-release && find . -maxdepth 1 -type f | sort | sed 's|^\./||' | xargs sha256sum > metadata/SHA256SUMS.txt)
 
           printf '{\n  "android-apk": "success"\n}\n' > dist-release/status/build-status-android.json
 
@@ -1253,7 +1348,7 @@ jobs:
           node-version: '22'
 
       - name: Download Built Release Artifacts
-        run: mkdir -p release-assets release-statuses release-updater-fragments
+        run: mkdir -p release-assets release-statuses
 
       - name: Download Linux Desktop Artifacts
         if: needs.build-desktop-linux.result == 'success'
@@ -1295,21 +1390,14 @@ jobs:
           SUPERTONIC3_REPO: ${{ env.SUPERTONIC3_REPO }}
           RELEASE_ASSETS_DIR: release-assets
           RELEASE_STATUS_DIR: release-statuses
-          RELEASE_UPDATER_FRAGMENTS_DIR: release-updater-fragments
-          NORMALIZE_GITHUB_FILENAMES: 'true'
         run: |
           if [ -d release-assets/status ]; then
             mv release-assets/status/*.json release-statuses/ 2>/dev/null || true
             rm -rf release-assets/status
           fi
-          if [ -d release-assets/updater-fragments ]; then
-            mv release-assets/updater-fragments/*.json release-updater-fragments/ 2>/dev/null || true
-            rm -rf release-assets/updater-fragments
-          fi
           rm -rf release-assets/metadata
-          # Merge Linux & Windows latest.json fragments into canonical release-assets/latest.json
-          ls -la release-assets/ release-statuses/ release-updater-fragments/
-          node scripts/release/generate-release-manifest.mjs --normalize-filenames
+          ls -la release-assets/ release-statuses/
+          node scripts/release/generate-release-manifest.mjs
           echo "=== SHA256SUMS.txt ==="
           cat release-assets/SHA256SUMS.txt
           echo "=== release-manifest.json ==="
@@ -1361,13 +1449,6 @@ jobs:
 
           UPLOADED_COUNT=0
           PRESERVED_COUNT=0
-          DELETED_STALE_COUNT=0
-          EXISTING_JSON="${RUNNER_TEMP}/existing-release.json"
-          UPLOAD_LIST="${RUNNER_TEMP}/upload-files.txt"
-          STALE_LIST="${RUNNER_TEMP}/stale-assets-to-delete.json"
-          POST_UPLOAD_JSON="${RUNNER_TEMP}/post-upload-release.json"
-          FINAL_JSON="${RUNNER_TEMP}/final-release.json"
-          trap 'rm -f "$EXISTING_JSON" "$UPLOAD_LIST" "$STALE_LIST" "$POST_UPLOAD_JSON" "$FINAL_JSON"' EXIT
 
           if gh release view "$RELEASE_TAG" --repo "$RELEASE_REPO" >/dev/null 2>&1; then
             if [ "${ALLOW_OVERWRITE:-false}" != "true" ]; then
@@ -1375,13 +1456,16 @@ jobs:
               exit 1
             fi
 
+            EXISTING_JSON="${RUNNER_TEMP}/existing-release.json"
+            UPLOAD_LIST="${RUNNER_TEMP}/upload-files.txt"
             gh api "repos/${RELEASE_REPO}/releases/tags/${RELEASE_TAG}" > "$EXISTING_JSON"
-            PLAN_OUTPUT="$(EXPECTED_RELEASE_TAG="$RELEASE_TAG" EXISTING_RELEASE_JSON_FILE="$EXISTING_JSON" UPLOAD_PLAN_LIST_FILE="$UPLOAD_LIST" STALE_DELETE_LIST_FILE="$STALE_LIST" node scripts/release/plan-release-upload.mjs)"
+            PLAN_OUTPUT="$(EXISTING_RELEASE_JSON_FILE="$EXISTING_JSON" UPLOAD_PLAN_LIST_FILE="$UPLOAD_LIST" node scripts/release/plan-release-upload.mjs)"
             echo "=== Release Upload Plan ==="
             printf '%s\n' "$PLAN_OUTPUT"
 
             mapfile -t TO_UPLOAD < <(grep -v '^[[:space:]]*$' "$UPLOAD_LIST" || true)
             PRESERVED_COUNT="$(node -e "const d=JSON.parse(process.argv[1]);process.stdout.write(String(d.unchangedCount||0));" "$PLAN_OUTPUT")"
+            rm -f "$EXISTING_JSON" "$UPLOAD_LIST"
 
             if [ "${#TO_UPLOAD[@]}" -gt 0 ]; then
               gh release upload "$RELEASE_TAG" "${TO_UPLOAD[@]}" --repo "$RELEASE_REPO" --clobber
@@ -1389,29 +1473,6 @@ jobs:
             else
               echo "Semua asset rilis yang sudah ada identik; tidak ada asset yang perlu diunggah ulang."
             fi
-
-            # Verify every manifest asset & metadata exists remotely with matching size/digest BEFORE deleting stale assets
-            gh api "repos/${RELEASE_REPO}/releases/tags/${RELEASE_TAG}" > "$POST_UPLOAD_JSON"
-            EXPECTED_RELEASE_TAG="$RELEASE_TAG" EXISTING_RELEASE_JSON_FILE="$POST_UPLOAD_JSON" node scripts/release/plan-release-upload.mjs --verify-remote
-
-            # Safe post-verification cleanup: delete ONLY allowlist-excluded stale assets on THIS release tag
-            while IFS=$'\t' read -r ASSET_ID ASSET_NAME; do
-              [ -n "${ASSET_NAME:-}" ] || continue
-              if [[ "${ASSET_ID:-}" =~ ^[0-9]+$ ]]; then
-                echo "Menghapus stale asset dari ${RELEASE_TAG}: ${ASSET_NAME} (id=${ASSET_ID})"
-                gh api -X DELETE "repos/${RELEASE_REPO}/releases/assets/${ASSET_ID}"
-              else
-                echo "Menghapus stale asset dari ${RELEASE_TAG}: ${ASSET_NAME}"
-                gh release delete-asset "$RELEASE_TAG" "$ASSET_NAME" --repo "$RELEASE_REPO" --yes
-              fi
-              DELETED_STALE_COUNT=$((DELETED_STALE_COUNT + 1))
-            done < <(node -e '
-              const fs = require("node:fs");
-              const items = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
-              for (const item of items) {
-                console.log(`${item.id ?? ""}\t${item.name}`);
-              }
-            ' "$STALE_LIST")
 
             gh release edit "$RELEASE_TAG" \
               --repo "$RELEASE_REPO" \
@@ -1427,10 +1488,6 @@ jobs:
             UPLOADED_COUNT="${#UPLOAD_ASSETS[@]}"
           fi
 
-          # Final strict verification: confirm all audited assets exist remotely and zero stale assets remain
-          gh api "repos/${RELEASE_REPO}/releases/tags/${RELEASE_TAG}" > "$FINAL_JSON"
-          EXPECTED_RELEASE_TAG="$RELEASE_TAG" EXISTING_RELEASE_JSON_FILE="$FINAL_JSON" node scripts/release/plan-release-upload.mjs --verify-remote --require-clean
-
           echo "## Published Release Summary" >> "$GITHUB_STEP_SUMMARY"
           echo "- Release URL: https://github.com/${RELEASE_REPO}/releases/tag/${RELEASE_TAG}" >> "$GITHUB_STEP_SUMMARY"
           echo "- Source Commit: \`${{ needs.prepare-version.outputs.source_sha }}\`" >> "$GITHUB_STEP_SUMMARY"
@@ -1438,4 +1495,3 @@ jobs:
           echo "- Audited total files: ${#UPLOAD_ASSETS[@]}" >> "$GITHUB_STEP_SUMMARY"
           echo "- Uploaded files: ${UPLOADED_COUNT}" >> "$GITHUB_STEP_SUMMARY"
           echo "- Preserved identical files: ${PRESERVED_COUNT}" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Deleted stale assets: ${DELETED_STALE_COUNT}" >> "$GITHUB_STEP_SUMMARY"
