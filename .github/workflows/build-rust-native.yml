@@ -242,73 +242,66 @@ jobs:
             }
           }
 
-          const desktopPkg = JSON.parse(fs.readFileSync('desktop/package.json', 'utf8'));
-          const desktopAllDeps = { ...(desktopPkg.dependencies || {}), ...(desktopPkg.devDependencies || {}) };
-          for (const legacyDep of ['electron', 'electron-builder', 'electron-updater', 'node-pty']) {
-            if (legacyDep in desktopAllDeps) {
-              throw new Error(`Dependency Electron legacy masih ada di desktop/package.json: ${legacyDep}`);
+          if (fs.existsSync('desktop/package.json')) {
+            const desktopPkg = JSON.parse(fs.readFileSync('desktop/package.json', 'utf8'));
+            const desktopAllDeps = { ...(desktopPkg.dependencies || {}), ...(desktopPkg.devDependencies || {}) };
+            for (const legacyDep of ['electron', 'electron-builder', 'electron-updater', 'node-pty']) {
+              if (legacyDep in desktopAllDeps) {
+                throw new Error(`Dependency Electron legacy masih ada di desktop/package.json: ${legacyDep}`);
+              }
             }
-          }
-          if (!('@tauri-apps/cli' in desktopAllDeps)) {
-            throw new Error('desktop/package.json wajib menyertakan @tauri-apps/cli pada devDependencies.');
-          }
-          if (desktopPkg.main !== undefined || desktopPkg.build !== undefined) {
-            throw new Error('desktop/package.json tidak boleh mempertahankan field Electron main/build.');
           }
 
-          const tauriCargoPath = 'desktop/src-tauri/Cargo.toml';
-          if (!fs.existsSync(tauriCargoPath)) {
-            throw new Error('desktop/src-tauri/Cargo.toml tidak ditemukan.');
+          const pubspecPath = 'flutter_desktop/pubspec.yaml';
+          if (!fs.existsSync(pubspecPath)) {
+            throw new Error('flutter_desktop/pubspec.yaml tidak ditemukan.');
           }
-          const tauriCargo = fs.readFileSync(tauriCargoPath, 'utf8');
-          const desktopLinkedCrates = requiredCrates.filter((rel) => rel !== 'crates/ocong-cli');
-          for (const rel of desktopLinkedCrates) {
-            if (!tauriCargo.includes(`../../rust/${rel}`)) {
-              throw new Error(`desktop/src-tauri/Cargo.toml wajib menautkan crate in-process: ../../rust/${rel}`);
-            }
-          }
-          if (!/onnx\s*=\s*\[\s*"ocong-tts\/onnx"\s*,\s*"ocong-platform\/onnx"\s*\]/.test(tauriCargo)) {
-            throw new Error('desktop/src-tauri/Cargo.toml wajib mendefinisikan feature onnx = ["ocong-tts/onnx", "ocong-platform/onnx"].');
+          const pubspecSrc = fs.readFileSync(pubspecPath, 'utf8');
+          if (!/flutter:\s*\r?\n\s*sdk:\s*flutter/.test(pubspecSrc)) {
+            throw new Error('flutter_desktop/pubspec.yaml wajib menggunakan Flutter SDK.');
           }
 
-          const tauriConfPath = 'desktop/src-tauri/tauri.conf.json';
-          if (!fs.existsSync(tauriConfPath)) {
-            throw new Error('desktop/src-tauri/tauri.conf.json tidak ditemukan.');
+          const appIdentityPath = 'flutter_desktop/lib/config/app_identity.dart';
+          if (!fs.existsSync(appIdentityPath)) {
+            throw new Error('flutter_desktop/lib/config/app_identity.dart tidak ditemukan.');
           }
-          const tauriConf = JSON.parse(fs.readFileSync(tauriConfPath, 'utf8'));
-          if (tauriConf.identifier !== 'com.chatocong.desktop') {
-            throw new Error(`tauri.conf.json identifier tidak sesuai: ${tauriConf.identifier}`);
+          const appIdentitySrc = fs.readFileSync(appIdentityPath, 'utf8');
+          if (!appIdentitySrc.includes("com.chatocong.desktop")) {
+            throw new Error('app_identity.dart wajib mempertahankan appId com.chatocong.desktop.');
           }
-          if (tauriConf.build?.frontendDist !== '../build-resources/frontend') {
-            throw new Error(`tauri.conf.json build.frontendDist harus '../build-resources/frontend' (aktual: ${tauriConf.build?.frontendDist}).`);
+          if (!appIdentitySrc.includes("4B2F8C91-3D6E-4A7B-9E12-8C5A0F4D7B31")) {
+            throw new Error('app_identity.dart wajib mempertahankan WiX UpgradeCode 4B2F8C91-3D6E-4A7B-9E12-8C5A0F4D7B31.');
           }
-          if (!String(tauriConf.build?.beforeBuildCommand || '').includes('prepare-resources.cjs')) {
-            throw new Error('tauri.conf.json build.beforeBuildCommand wajib menjalankan scripts/prepare-resources.cjs.');
+
+          const dartFfiPath = 'flutter_desktop/lib/ffi/ocong_rust_ffi.dart';
+          const ffiHeaderPath = 'rust/crates/ocong-platform/include/ocong_platform.h';
+          const flutterFfiRsPath = 'rust/crates/ocong-platform/src/flutter_ffi.rs';
+          if (!fs.existsSync(dartFfiPath) || !fs.existsSync(ffiHeaderPath) || !fs.existsSync(flutterFfiRsPath)) {
+            throw new Error('Kontrak FFI Flutter <-> Rust C-ABI v2 tidak lengkap (dart/header/flutter_ffi.rs).');
           }
-          const tauriResources = tauriConf.bundle?.resources;
-          if (!tauriResources || typeof tauriResources !== 'object' || Array.isArray(tauriResources) || tauriResources['../build-resources/runtime/'] !== 'lib/') {
-            throw new Error("tauri.conf.json wajib memetakan bundle.resources['../build-resources/runtime/'] = 'lib/' untuk ONNX Runtime Tauri 2.");
+          const dartFfiSrc = fs.readFileSync(dartFfiPath, 'utf8');
+          const ffiHeaderSrc = fs.readFileSync(ffiHeaderPath, 'utf8');
+          const rustFfiCombined = fs.readFileSync('rust/crates/ocong-platform/src/lib.rs', 'utf8') + '\n' + fs.readFileSync(flutterFfiRsPath, 'utf8');
+          const dartFfiSyms = [...new Set([...dartFfiSrc.matchAll(/lookupFunction<[^>]+>\(\s*'(ocong_[a-z0-9_]+)'/g)].map((m) => m[1]))];
+          if (dartFfiSyms.length === 0) {
+            throw new Error('ocong_rust_ffi.dart tidak mendeklarasikan binding C-ABI ocong_*.');
           }
-          const tauriTargets = Array.isArray(tauriConf.bundle?.targets) ? tauriConf.bundle.targets : [];
-          for (const target of ['nsis', 'msi', 'appimage', 'deb', 'rpm']) {
-            if (!tauriTargets.includes(target)) {
-              throw new Error(`tauri.conf.json bundle.targets wajib menyertakan '${target}'.`);
+          for (const sym of dartFfiSyms) {
+            if (!new RegExp(`\\b${sym}\\s*\\(`).test(ffiHeaderSrc)) {
+              throw new Error(`Simbol C-ABI hilang di ocong_platform.h: ${sym}`);
+            }
+            if (!new RegExp(`pub\\s+(?:unsafe\\s+)?extern\\s+"C"\\s+fn\\s+${sym}\\b`).test(rustFfiCombined)) {
+              throw new Error(`Simbol C-ABI Rust hilang untuk Flutter FFI: ${sym}`);
             }
           }
-          if (!fs.existsSync('desktop/src-tauri/capabilities/default.json')) {
-            throw new Error('desktop/src-tauri/capabilities/default.json tidak ditemukan.');
+
+          const desktopEntryPath = 'flutter_desktop/packaging/linux/chat-ocong-desktop.desktop';
+          if (!fs.existsSync(desktopEntryPath)) {
+            throw new Error('flutter_desktop/packaging/linux/chat-ocong-desktop.desktop tidak ditemukan.');
           }
-          const tauriLibPath = 'desktop/src-tauri/src/lib.rs';
-          const tauriLibSrc = fs.existsSync(tauriLibPath) ? fs.readFileSync(tauriLibPath, 'utf8') : '';
-          if (!tauriLibSrc.includes('tauri::generate_handler![') || !tauriLibSrc.includes('resource_dir()')) {
-            throw new Error('desktop/src-tauri/src/lib.rs wajib memiliki tauri::generate_handler![] dan resolusi resource_dir() untuk ONNX Runtime.');
-          }
-          const prepareResPath = 'desktop/scripts/prepare-resources.cjs';
-          if (!fs.existsSync(prepareResPath) || !fs.readFileSync(prepareResPath, 'utf8').includes('validateOnnxRuntimeBundle')) {
-            throw new Error('desktop/scripts/prepare-resources.cjs wajib menyediakan validateOnnxRuntimeBundle untuk Tauri 2.');
-          }
-          if (!fs.existsSync('web/chat-ocong/frontend/tauri-bridge.js')) {
-            throw new Error('web/chat-ocong/frontend/tauri-bridge.js tidak ditemukan.');
+          const desktopEntrySrc = fs.readFileSync(desktopEntryPath, 'utf8');
+          if (!desktopEntrySrc.includes('StartupWMClass=com.chatocong.desktop')) {
+            throw new Error('chat-ocong-desktop.desktop wajib mempertahankan StartupWMClass=com.chatocong.desktop.');
           }
 
           const gradle = fs.readFileSync('apk/app/build.gradle.kts', 'utf8');
@@ -328,7 +321,7 @@ jobs:
               throw new Error(`Simbol JNI Rust hilang untuk ${fnName}: ${sym}`);
             }
           }
-          console.log(`STATIC_WORKSPACE_AUDIT_OK crates=${requiredCrates.length} jniSymbols=${externals.length}`);
+          console.log(`STATIC_WORKSPACE_AUDIT_OK crates=${requiredCrates.length} flutterFfiSymbols=${dartFfiSyms.length} jniSymbols=${externals.length}`);
           NODE
 
           echo "source_sha=${SOURCE_SHA}" >> "$GITHUB_OUTPUT"
