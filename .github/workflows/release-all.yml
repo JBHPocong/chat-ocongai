@@ -240,7 +240,7 @@ jobs:
           node-version: '22'
 
       - name: Run Unified Release Script Unit Tests
-        run: node --test scripts/release/release-scripts.test.mjs scripts/release/forensic-release-updater.test.mjs scripts/release/forensic-updater-version.test.mjs
+        run: node --test scripts/release/release-scripts.test.mjs scripts/release/forensic-release-updater.test.mjs scripts/release/forensic-updater-version.test.mjs scripts/release/flutter-release.test.mjs
 
       - name: Resolve Unified Version Against JBHPocong/chat-ocongai
         id: resolve
@@ -316,14 +316,14 @@ jobs:
     secrets: inherit
 
   build-desktop-linux:
-    name: Build Linux Desktop (Tauri 2 — AppImage / DEB / RPM)
+    name: Build Linux Desktop (Flutter + Rust C-ABI v2 — AppImage / DEB / RPM)
     needs: [prepare-version, build-rust-native]
     if: needs.prepare-version.outputs.build_desktop_linux == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 40
     defaults:
       run:
-        working-directory: desktop
+        working-directory: flutter_desktop
     steps:
       - name: Checkout Private Source Repository
         uses: actions/checkout@v4
@@ -338,49 +338,51 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Setup Rust Stable Toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Setup Flutter Stable SDK
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.27.4'
+          cache: true
+          cache-key: 'flutter-linux-:os:-:channel:-:version:-:arch:-:hash:'
 
-      - name: Cache Cargo & Tauri Target
+      - name: Cache Dart Pub Cache
         uses: actions/cache@v4
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            desktop/src-tauri/target
-          key: tauri-linux-cargo-${{ hashFiles('desktop/src-tauri/Cargo.toml', 'rust/Cargo.toml', 'rust/Cargo.lock', 'rust/crates/*/Cargo.toml') }}
+          path: ~/.pub-cache
+          key: flutter-linux-pub-${{ hashFiles('flutter_desktop/pubspec.yaml', 'flutter_desktop/pubspec.lock') }}
           restore-keys: |
-            tauri-linux-cargo-
+            flutter-linux-pub-
 
-      - name: Install Linux Tauri 2 Dependencies (WebKitGTK 4.1, AppIndicator, librsvg2, rpm, dpkg)
+      - name: Install Linux Flutter, WebKitGTK & Packaging Dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
+            clang \
+            cmake \
+            ninja-build \
+            pkg-config \
+            libgtk-3-dev \
+            liblzma-dev \
             libwebkit2gtk-4.1-dev \
-            build-essential \
-            curl \
-            wget \
-            file \
-            libxdo-dev \
-            libssl-dev \
             libayatana-appindicator3-dev \
             librsvg2-dev \
             libsecret-1-dev \
             libasound2-dev \
             patchelf \
             rpm \
-            dpkg-dev
+            dpkg-dev \
+            file \
+            curl \
+            wget
 
-      - name: Install Tauri CLI
-        run: npm install --no-audit --no-fund
-
-      - name: Download Verified Linux ONNX Runtime Artifact
+      - name: Download Verified Linux Rust Native Core & ONNX Runtime Artifact
         uses: actions/download-artifact@v4
         with:
           name: ocong-rust-linux-x64
           path: ${{ runner.temp }}/ocong-rust-linux-x64
 
-      - name: Verify & Stage Linux ONNX Runtime (runtime-only, zero sidecar)
+      - name: Verify & Stage Linux Rust C-ABI v2 Library & ONNX Runtime
         env:
           EXPECTED_SOURCE_SHA: ${{ needs.prepare-version.outputs.source_sha }}
           RUST_STAGE_DIR: ${{ runner.temp }}/ocong-rust-linux-x64
@@ -402,87 +404,200 @@ jobs:
               sys.exit("Linux native artifact harus dibangun dengan enable_onnx_feature=true")
           if meta.get("supertonicRepo") != os.environ["SUPERTONIC3_REPO"]:
               sys.exit(f"Unexpected supertonicRepo: {meta.get('supertonicRepo')}")
-          print("LINUX_ORT_METADATA_OK", json.dumps(meta))
+          print("LINUX_NATIVE_METADATA_OK", json.dumps(meta))
           PY
+          RUST_SO_SRC="${RUST_STAGE_DIR}/libocong_platform.so"
           ORT_SRC="${RUST_STAGE_DIR}/lib/libonnxruntime.so"
+          test -f "$RUST_SO_SRC" && test ! -L "$RUST_SO_SRC" && test -s "$RUST_SO_SRC"
           test -f "$ORT_SRC" && test ! -L "$ORT_SRC" && test -s "$ORT_SRC"
+          file "$RUST_SO_SRC" | grep -Eq 'ELF 64-bit.*x86-64' || { echo "::error::ABI Linux Rust C-ABI v2 tidak valid pada $RUST_SO_SRC"; exit 1; }
           file "$ORT_SRC" | grep -Eq 'ELF 64-bit.*x86-64' || { echo "::error::ABI Linux ONNX Runtime tidak valid pada $ORT_SRC"; exit 1; }
           rm -rf build-resources/runtime
           mkdir -p build-resources/runtime
+          cp -L "$RUST_SO_SRC" build-resources/runtime/libocong_platform.so
           cp -L "$ORT_SRC" build-resources/runtime/libonnxruntime.so
-          chmod 644 build-resources/runtime/libonnxruntime.so
+          chmod 644 build-resources/runtime/libocong_platform.so build-resources/runtime/libonnxruntime.so
           ls -lh build-resources/runtime/
 
-      - name: Generate Icons, Verify Monaco Bundle & Stage Resources (ONNX Required)
+      - name: Sync Flutter Desktop Version & Run Flutter Checks
         env:
-          REQUIRE_ONNX_RUNTIME: '1'
+          BUILD_VER: ${{ needs.prepare-version.outputs.desktop_version }}
+          BUILD_CODE: ${{ needs.prepare-version.outputs.android_version_code }}
         run: |
-          npm run generate:icons
-          npm run verify:monaco
-          npm run prepare:resources:strict
+          set -euo pipefail
+          node ../scripts/release/sync-flutter-version.mjs --version "$BUILD_VER" --build-number "$BUILD_CODE" --flutter-dir .
+          node ../scripts/release/sync-flutter-version.mjs --version "$BUILD_VER" --build-number "$BUILD_CODE" --flutter-dir . --verify
+          if [ ! -d linux ]; then
+            flutter create --platforms=linux --org com.chatocong --project-name chat_ocong_desktop .
+          fi
+          flutter pub get
+          flutter analyze --fatal-infos
+          flutter test
 
-      - name: Run Desktop Migration & Regression Tests
-        run: npm test
-
-      - name: Run Rust Backend Tests (Tauri 2 Crate + ONNX Feature)
-        run: cargo test --manifest-path src-tauri/Cargo.toml --features onnx
-
-      - name: Build Tauri 2 Linux Bundles (AppImage / DEB / RPM + ONNX Runtime)
-        id: pkg_tauri_linux
+      - name: Build Flutter Linux Bundles (AppImage / DEB / RPM + Rust Core + ONNX Runtime)
+        id: pkg_flutter_linux
         continue-on-error: true
         env:
           BUILD_VER: ${{ needs.prepare-version.outputs.desktop_version }}
+          BUILD_CODE: ${{ needs.prepare-version.outputs.android_version_code }}
+          REQUIRE_ONNX_RUNTIME: '1'
         run: |
           set -euo pipefail
-          rm -rf src-tauri/target/release/bundle dist-release
-          node ../scripts/release/sync-desktop-version.mjs --version "$BUILD_VER" --desktop-dir .
-          node ../scripts/release/sync-desktop-version.mjs --version "$BUILD_VER" --desktop-dir . --verify
-          npx tauri build --bundles appimage,deb,rpm --features onnx
+          rm -rf build/linux/x64/release/bundle dist-packages dist-release
+          node ../scripts/release/sync-flutter-version.mjs --version "$BUILD_VER" --build-number "$BUILD_CODE" --flutter-dir . --verify
+
+          flutter build linux --release
+          BUNDLE_DIR="build/linux/x64/release/bundle"
+          test -x "${BUNDLE_DIR}/chat_ocong_desktop"
+          mkdir -p "${BUNDLE_DIR}/lib"
+          cp -f build-resources/runtime/libocong_platform.so "${BUNDLE_DIR}/lib/libocong_platform.so"
+          cp -f build-resources/runtime/libonnxruntime.so "${BUNDLE_DIR}/lib/libonnxruntime.so"
+          chmod 755 "${BUNDLE_DIR}/lib/libocong_platform.so" "${BUNDLE_DIR}/lib/libonnxruntime.so"
+
+          ICON_SRC=""
+          for candidate in ../web/chat-ocong/frontend/icon-512.png ../web/public/icon-512.png; do
+            if [ -f "$candidate" ]; then ICON_SRC="$candidate"; break; fi
+          done
+          mkdir -p dist-packages/deb dist-packages/rpm dist-packages/appimage
+
+          # 1) DEB Package
+          DEB_ROOT="$(mktemp -d)"
+          mkdir -p "$DEB_ROOT/DEBIAN" "$DEB_ROOT/opt/chat-ocong-desktop" \
+            "$DEB_ROOT/usr/share/applications" "$DEB_ROOT/usr/bin" \
+            "$DEB_ROOT/usr/share/icons/hicolor/512x512/apps"
+          cp -a "${BUNDLE_DIR}/." "$DEB_ROOT/opt/chat-ocong-desktop/"
+          ln -sf /opt/chat-ocong-desktop/chat_ocong_desktop "$DEB_ROOT/usr/bin/chat_ocong_desktop"
+          cp packaging/linux/chat-ocong-desktop.desktop \
+            "$DEB_ROOT/usr/share/applications/com.chatocong.desktop.desktop"
+          if [ -n "$ICON_SRC" ]; then
+            cp "$ICON_SRC" "$DEB_ROOT/usr/share/icons/hicolor/512x512/apps/chat-ocong-desktop.png"
+          fi
+          cat > "$DEB_ROOT/DEBIAN/control" <<EOF
+          Package: chat-ocong-desktop
+          Version: ${BUILD_VER}
+          Section: devel
+          Priority: optional
+          Architecture: amd64
+          Depends: libgtk-3-0, libwebkit2gtk-4.1-0
+          Maintainer: Chat OcongAI <noreply@chat-ocongai.local>
+          Description: Chat OcongAI Desktop (Flutter + Rust Native Core C-ABI v2)
+          EOF
+          DEB_OUT="dist-packages/deb/Chat.Ocong.Desktop_${BUILD_VER}_amd64.deb"
+          dpkg-deb --build "$DEB_ROOT" "$DEB_OUT"
+          rm -rf "$DEB_ROOT"
+
+          dpkg-deb -I "$DEB_OUT"
+          DEB_VER="$(dpkg-deb -f "$DEB_OUT" Version | tr -d '[:space:]')"
+          if [ "$DEB_VER" != "$BUILD_VER" ]; then
+            echo "::error::Versi paket DEB ($DEB_VER) tidak cocok dengan BUILD_VER ($BUILD_VER)."
+            exit 1
+          fi
+          DEB_CONTENTS="$(dpkg-deb -c "$DEB_OUT")"
+          printf '%s\n' "$DEB_CONTENTS" | grep -Fq "chat_ocong_desktop" || { echo "::error::Binary chat_ocong_desktop hilang dari DEB"; exit 1; }
+          printf '%s\n' "$DEB_CONTENTS" | grep -Eq '\.desktop$' || { echo "::error::Entry .desktop hilang dari DEB"; exit 1; }
+          printf '%s\n' "$DEB_CONTENTS" | grep -Fq "libocong_platform.so" || { echo "::error::libocong_platform.so hilang dari DEB"; exit 1; }
+          printf '%s\n' "$DEB_CONTENTS" | grep -Fq "libonnxruntime.so" || { echo "::error::libonnxruntime.so hilang dari DEB"; exit 1; }
+
+          # 2) RPM Package
+          RPM_TOP="$(mktemp -d)"
+          mkdir -p "$RPM_TOP/BUILD" "$RPM_TOP/RPMS" "$RPM_TOP/SOURCES" "$RPM_TOP/SPECS" "$RPM_TOP/SRPMS"
+          if [[ "$BUILD_VER" == *-* ]]; then
+            RPM_BASE_VER="${BUILD_VER%%-*}"
+            RPM_PREREL="$(printf '%s' "${BUILD_VER#*-}" | tr '-' '.')"
+            RPM_REL="0.${RPM_PREREL}"
+          else
+            RPM_BASE_VER="$BUILD_VER"
+            RPM_REL="1"
+          fi
+          RPM_ICON_INSTALL=""
+          RPM_ICON_FILE=""
+          if [ -n "$ICON_SRC" ]; then
+            RPM_ICON_INSTALL="cp ${PWD}/${ICON_SRC} %{buildroot}/usr/share/icons/hicolor/512x512/apps/chat-ocong-desktop.png"
+            RPM_ICON_FILE="/usr/share/icons/hicolor/512x512/apps/chat-ocong-desktop.png"
+          fi
+          cat > "$RPM_TOP/SPECS/chat-ocong-desktop.spec" <<EOF
+          %global __strip /bin/true
+          %global __os_install_post %{nil}
+          %global debug_package %{nil}
+
+          Name:           chat-ocong-desktop
+          Version:        ${RPM_BASE_VER}
+          Release:        ${RPM_REL}
+          Summary:        Chat OcongAI Desktop (Flutter + Rust Native Core C-ABI v2)
+          License:        Proprietary
+          Requires:       gtk3, webkit2gtk4.1
+          AutoReqProv:    no
+
+          %description
+          Chat OcongAI Desktop powered by Flutter + Dart FFI and Rust Native Core (C-ABI v2).
+
+          %install
+          mkdir -p %{buildroot}/opt/chat-ocong-desktop
+          mkdir -p %{buildroot}/usr/bin
+          mkdir -p %{buildroot}/usr/share/applications
+          mkdir -p %{buildroot}/usr/share/icons/hicolor/512x512/apps
+          cp -a ${PWD}/${BUNDLE_DIR}/. %{buildroot}/opt/chat-ocong-desktop/
+          ln -sf /opt/chat-ocong-desktop/chat_ocong_desktop %{buildroot}/usr/bin/chat_ocong_desktop
+          cp ${PWD}/packaging/linux/chat-ocong-desktop.desktop %{buildroot}/usr/share/applications/com.chatocong.desktop.desktop
+          ${RPM_ICON_INSTALL}
+
+          %files
+          /opt/chat-ocong-desktop
+          /usr/bin/chat_ocong_desktop
+          /usr/share/applications/com.chatocong.desktop.desktop
+          ${RPM_ICON_FILE}
+          EOF
+          rpmbuild --define "_topdir $RPM_TOP" -bb "$RPM_TOP/SPECS/chat-ocong-desktop.spec"
+          RPM_BUILT="$(find "$RPM_TOP/RPMS" -type f -name '*.rpm' | head -n 1)"
+          test -n "$RPM_BUILT" && test -s "$RPM_BUILT"
+          RPM_OUT="dist-packages/rpm/Chat.Ocong.Desktop-${BUILD_VER}-1.x86_64.rpm"
+          cp "$RPM_BUILT" "$RPM_OUT"
+          rm -rf "$RPM_TOP"
+
+          rpm -qip "$RPM_OUT"
+          RPM_VER="$(rpm -qp --queryformat '%{VERSION}' "$RPM_OUT" | tr -d '[:space:]')"
+          if [ "$RPM_VER" != "$RPM_BASE_VER" ]; then
+            echo "::error::Versi paket RPM ($RPM_VER) tidak cocok dengan RPM_BASE_VER ($RPM_BASE_VER)."
+            exit 1
+          fi
+          RPM_CONTENTS="$(rpm -qlp "$RPM_OUT")"
+          printf '%s\n' "$RPM_CONTENTS" | grep -Fq "chat_ocong_desktop" || { echo "::error::Binary chat_ocong_desktop hilang dari RPM"; exit 1; }
+          printf '%s\n' "$RPM_CONTENTS" | grep -Eq '\.desktop$' || { echo "::error::Entry .desktop hilang dari RPM"; exit 1; }
+          printf '%s\n' "$RPM_CONTENTS" | grep -Fq "libocong_platform.so" || { echo "::error::libocong_platform.so hilang dari RPM"; exit 1; }
+          printf '%s\n' "$RPM_CONTENTS" | grep -Fq "libonnxruntime.so" || { echo "::error::libonnxruntime.so hilang dari RPM"; exit 1; }
+
+          # 3) AppImage Package
+          APPDIR="$(mktemp -d)/ChatOcongDesktop.AppDir"
+          mkdir -p "$APPDIR"
+          cp -a "${BUNDLE_DIR}/." "$APPDIR/"
+          cp packaging/linux/chat-ocong-desktop.desktop "$APPDIR/chat-ocong-desktop.desktop"
+          if [ -n "$ICON_SRC" ]; then
+            cp "$ICON_SRC" "$APPDIR/chat-ocong-desktop.png"
+            cp "$ICON_SRC" "$APPDIR/.DirIcon"
+          fi
+          cat > "$APPDIR/AppRun" <<'APPRUN'
+          #!/bin/sh
+          HERE="$(dirname "$(readlink -f "$0")")"
+          export LD_LIBRARY_PATH="${HERE}/lib:${LD_LIBRARY_PATH:-}"
+          exec "${HERE}/chat_ocong_desktop" "$@"
+          APPRUN
+          chmod 755 "$APPDIR/AppRun"
+          APPIMAGETOOL="${RUNNER_TEMP}/appimagetool-x86_64.AppImage"
+          curl -fsSL --retry 4 --retry-delay 2 \
+            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage" \
+            -o "$APPIMAGETOOL"
+          chmod +x "$APPIMAGETOOL"
+          APPIMAGE_OUT="dist-packages/appimage/Chat.Ocong.Desktop_${BUILD_VER}_amd64.AppImage"
+          ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "$APPIMAGETOOL" --no-appstream "$APPDIR" "$APPIMAGE_OUT"
+          rm -rf "$(dirname "$APPDIR")" "$APPIMAGETOOL"
+          test -s "$APPIMAGE_OUT"
 
           for dir in appimage deb rpm; do
-            ls -lh "src-tauri/target/release/bundle/${dir}/" 2>/dev/null || true
+            ls -lh "dist-packages/${dir}/" 2>/dev/null || true
           done
 
-          DEB_FILES=(src-tauri/target/release/bundle/deb/*.deb)
-          if [ -e "${DEB_FILES[0]}" ]; then
-            if [ "${#DEB_FILES[@]}" -ne 1 ]; then
-              echo "::error::Terdeteksi lebih dari satu file DEB di output build (${DEB_FILES[*]}). Bersihkan cache bundle terlebih dahulu."
-              exit 1
-            fi
-            DEB_FILE="${DEB_FILES[0]}"
-            dpkg-deb -I "$DEB_FILE"
-            DEB_VER="$(dpkg-deb -f "$DEB_FILE" Version | tr -d '[:space:]')"
-            if [ "$DEB_VER" != "$BUILD_VER" ]; then
-              echo "::error::Versi paket DEB ($DEB_VER) tidak cocok dengan BUILD_VER ($BUILD_VER)."
-              exit 1
-            fi
-            DEB_CONTENTS="$(dpkg-deb -c "$DEB_FILE")"
-            printf '%s\n' "$DEB_CONTENTS" | grep -Fq "chat-ocong-desktop" || { echo "::error::Binary chat-ocong-desktop hilang dari DEB"; exit 1; }
-            printf '%s\n' "$DEB_CONTENTS" | grep -Eq '\.desktop$' || { echo "::error::Entry .desktop hilang dari DEB"; exit 1; }
-            printf '%s\n' "$DEB_CONTENTS" | grep -Fq "libonnxruntime.so" || { echo "::error::libonnxruntime.so hilang dari DEB"; exit 1; }
-          fi
-
-          RPM_FILES=(src-tauri/target/release/bundle/rpm/*.rpm)
-          if [ -e "${RPM_FILES[0]}" ]; then
-            if [ "${#RPM_FILES[@]}" -ne 1 ]; then
-              echo "::error::Terdeteksi lebih dari satu file RPM di output build (${RPM_FILES[*]}). Bersihkan cache bundle terlebih dahulu."
-              exit 1
-            fi
-            RPM_FILE="${RPM_FILES[0]}"
-            rpm -qip "$RPM_FILE"
-            RPM_VER="$(rpm -qp --queryformat '%{VERSION}' "$RPM_FILE" | tr -d '[:space:]')"
-            if [ "$RPM_VER" != "$BUILD_VER" ]; then
-              echo "::error::Versi paket RPM ($RPM_VER) tidak cocok dengan BUILD_VER ($BUILD_VER)."
-              exit 1
-            fi
-            RPM_CONTENTS="$(rpm -qlp "$RPM_FILE")"
-            printf '%s\n' "$RPM_CONTENTS" | grep -Fq "chat-ocong-desktop" || { echo "::error::Binary chat-ocong-desktop hilang dari RPM"; exit 1; }
-            printf '%s\n' "$RPM_CONTENTS" | grep -Eq '\.desktop$' || { echo "::error::Entry .desktop hilang dari RPM"; exit 1; }
-            printf '%s\n' "$RPM_CONTENTS" | grep -Fq "libonnxruntime.so" || { echo "::error::libonnxruntime.so hilang dari RPM"; exit 1; }
-          fi
-
       - name: Prepare Flat Linux Release Staging Directory
-        if: ${{ !cancelled() && steps.pkg_tauri_linux.outcome != 'skipped' }}
+        if: ${{ !cancelled() && steps.pkg_flutter_linux.outcome != 'skipped' }}
         env:
           BUILD_VER: ${{ needs.prepare-version.outputs.desktop_version }}
           RELEASE_TAG: ${{ needs.prepare-version.outputs.release_tag }}
@@ -491,10 +606,9 @@ jobs:
         run: |
           rm -rf dist-release
           mkdir -p dist-release/status dist-release/metadata dist-release/updater-fragments
-          cp src-tauri/target/release/bundle/appimage/*.AppImage dist-release/ 2>/dev/null || true
-          cp src-tauri/target/release/bundle/deb/*.deb dist-release/ 2>/dev/null || true
-          cp src-tauri/target/release/bundle/rpm/*.rpm dist-release/ 2>/dev/null || true
-          cp src-tauri/target/release/bundle/latest.json dist-release/updater-fragments/latest-linux.json 2>/dev/null || true
+          cp dist-packages/appimage/*.AppImage dist-release/ 2>/dev/null || true
+          cp dist-packages/deb/*.deb dist-release/ 2>/dev/null || true
+          cp dist-packages/rpm/*.rpm dist-release/ 2>/dev/null || true
           RELEASE_ASSETS_DIR=dist-release RELEASE_UPDATER_FRAGMENTS_DIR=dist-release/updater-fragments node ../scripts/release/generate-release-manifest.mjs --normalize-only
           APPIMAGE_OK=$(find dist-release -maxdepth 1 -type f -name '*.AppImage' -size +0c 2>/dev/null | grep -q . && echo success || echo failure)
           DEB_OK=$(find dist-release -maxdepth 1 -type f -name '*.deb' -size +0c 2>/dev/null | grep -q . && echo success || echo failure)
@@ -513,7 +627,7 @@ jobs:
           print(json.dumps({
               "appName": "Chat OcongAI",
               "packageId": "com.chatocong.desktop",
-              "runtime": "tauri-2",
+              "runtime": "flutter-rust-ffi",
               "version": os.environ["BUILD_VER"],
               "releaseTag": os.environ["RELEASE_TAG"],
               "sourceRepo": os.environ["SOURCE_REPO"],
@@ -521,7 +635,7 @@ jobs:
               "platform": "linux",
               "arch": "x64",
               "targets": ["AppImage", "deb", "rpm"],
-              "rustCore": "tauri-2-rust-in-process",
+              "rustCore": "flutter-dart-ffi-c-abi-v2",
               "ptyBackend": "rust-unix-pty",
               "supertonicRepo": os.environ["SUPERTONIC3_REPO"],
               "onnxRuntimeEnabled": ort_present,
@@ -552,16 +666,16 @@ jobs:
           ls -la dist-release/ dist-release/metadata/
 
       - name: Upload Linux Release Staging Artifact
-        if: ${{ !cancelled() && steps.pkg_tauri_linux.outcome != 'skipped' }}
+        if: ${{ !cancelled() && steps.pkg_flutter_linux.outcome != 'skipped' }}
         uses: actions/upload-artifact@v4
         with:
           name: chat-ocongai-linux-x64
-          path: desktop/dist-release/
+          path: flutter_desktop/dist-release/
           if-no-files-found: error
           retention-days: 14
 
       - name: Verify All Linux Targets Succeeded
-        if: ${{ !cancelled() && steps.pkg_tauri_linux.outcome != 'skipped' }}
+        if: ${{ !cancelled() && steps.pkg_flutter_linux.outcome != 'skipped' }}
         env:
           BUILD_VER: ${{ needs.prepare-version.outputs.desktop_version }}
         run: |
@@ -571,12 +685,12 @@ jobs:
           APPIMAGE_OK=$([ "$APPIMAGE_COUNT" -eq 1 ] && echo success || echo failure)
           DEB_OK=$([ "$DEB_COUNT" -eq 1 ] && echo success || echo failure)
           RPM_OK=$([ "$RPM_COUNT" -eq 1 ] && echo success || echo failure)
-          echo "## Linux Release Build Status (Tauri 2)" >> "$GITHUB_STEP_SUMMARY"
+          echo "## Linux Release Build Status (Flutter + Rust C-ABI v2)" >> "$GITHUB_STEP_SUMMARY"
           echo "- AppImage: ${APPIMAGE_OK} (count=${APPIMAGE_COUNT})" >> "$GITHUB_STEP_SUMMARY"
           echo "- DEB: ${DEB_OK} (count=${DEB_COUNT})" >> "$GITHUB_STEP_SUMMARY"
           echo "- RPM: ${RPM_OK} (count=${RPM_COUNT})" >> "$GITHUB_STEP_SUMMARY"
           if [ "${APPIMAGE_OK}" != "success" ] || [ "${DEB_OK}" != "success" ] || [ "${RPM_OK}" != "success" ]; then
-            echo "::error::Target Linux Tauri 2 gagal atau duplikat (AppImage=${APPIMAGE_COUNT}, DEB=${DEB_COUNT}, RPM=${RPM_COUNT})."
+            echo "::error::Target Linux Flutter gagal atau duplikat (AppImage=${APPIMAGE_COUNT}, DEB=${DEB_COUNT}, RPM=${RPM_COUNT})."
             exit 1
           fi
           node -e '
@@ -594,14 +708,14 @@ jobs:
           '
 
   build-desktop-windows:
-    name: Build Windows Desktop (Tauri 2 — NSIS EXE + Isolated MSI)
+    name: Build Windows Desktop (Flutter + Rust C-ABI v2 — NSIS EXE + Isolated MSI)
     needs: [prepare-version, build-rust-native]
     if: needs.prepare-version.outputs.build_desktop_windows == 'true'
     runs-on: windows-2022
-    timeout-minutes: 40
+    timeout-minutes: 45
     defaults:
       run:
-        working-directory: desktop
+        working-directory: flutter_desktop
     steps:
       - name: Disable Git autocrlf Before Checkout
         working-directory: ${{ runner.temp }}
@@ -623,19 +737,21 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Setup Rust Stable Toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Setup Flutter Stable SDK
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.27.4'
+          cache: true
+          cache-key: 'flutter-win-:os:-:channel:-:version:-:arch:-:hash:'
 
-      - name: Cache Cargo & Tauri Target
+      - name: Cache Dart Pub Cache
         uses: actions/cache@v4
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            desktop/src-tauri/target
-          key: tauri-win-cargo-${{ hashFiles('desktop/src-tauri/Cargo.toml', 'rust/Cargo.toml', 'rust/Cargo.lock', 'rust/crates/*/Cargo.toml') }}
+          path: ~\AppData\Local\Pub\Cache
+          key: flutter-win-pub-${{ hashFiles('flutter_desktop/pubspec.yaml', 'flutter_desktop/pubspec.lock') }}
           restore-keys: |
-            tauri-win-cargo-
+            flutter-win-pub-
 
       - name: Verify Visual Studio 2022 C++ Toolchain
         shell: pwsh
@@ -646,20 +762,13 @@ jobs:
           $vs2022 = $vsJson | Where-Object { $_.installationVersion -match '^17\.' } | Sort-Object installationVersion -Descending | Select-Object -First 1
           if (-not $vs2022) { throw "Visual Studio 2022 (17.x) tidak ditemukan" }
 
-      - name: Install Tauri CLI
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          npm install --no-audit --no-fund
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Download Verified Windows ONNX Runtime Artifact
+      - name: Download Verified Windows Rust Native Core & ONNX Runtime Artifact
         uses: actions/download-artifact@v4
         with:
           name: ocong-rust-windows-x64
           path: ${{ runner.temp }}/ocong-rust-windows-x64
 
-      - name: Verify & Stage Windows ONNX Runtime (runtime-only, zero sidecar)
+      - name: Verify & Stage Windows Rust C-ABI v2 Library & ONNX Runtime
         shell: pwsh
         env:
           EXPECTED_SOURCE_SHA: ${{ needs.prepare-version.outputs.source_sha }}
@@ -690,94 +799,188 @@ jobs:
           if (-not $meta.onnxFeatureEnabled) { throw "Windows native artifact harus dibangun dengan enable_onnx_feature=true" }
           if ($meta.supertonicRepo -ne $env:SUPERTONIC3_REPO) { throw "Unexpected supertonicRepo: $($meta.supertonicRepo)" }
 
-          $dllSrc = Join-Path $stage "onnxruntime.dll"
-          if (-not (Test-Path $dllSrc -PathType Leaf) -or (Get-Item $dllSrc).Length -eq 0) {
-            throw "onnxruntime.dll hilang atau kosong di artifact ocong-rust-windows-x64"
+          function Assert-PeX64Dll([string]$Path, [string]$Label) {
+            if (-not (Test-Path $Path -PathType Leaf) -or (Get-Item $Path).Length -eq 0) {
+              throw "$Label hilang atau kosong: $Path"
+            }
+            $bytes = [System.IO.File]::ReadAllBytes($Path)
+            if ($bytes.Length -lt 64 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) {
+              throw "Header PE/MZ tidak valid pada $Label"
+            }
+            $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+            $machine = [BitConverter]::ToUInt16($bytes, $peOffset + 4)
+            if ($machine -ne 0x8664) {
+              throw ("Arsitektur PE $Label bukan x64 (machine=0x{0:X4})" -f $machine)
+            }
           }
-          $bytes = [System.IO.File]::ReadAllBytes($dllSrc)
-          if ($bytes.Length -lt 64 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) {
-            throw "Header PE/MZ tidak valid pada onnxruntime.dll"
-          }
-          $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
-          $machine = [BitConverter]::ToUInt16($bytes, $peOffset + 4)
-          if ($machine -ne 0x8664) {
-            throw ("Arsitektur PE onnxruntime.dll bukan x64 (machine=0x{0:X4})" -f $machine)
-          }
+
+          $rustDllSrc = Join-Path $stage "ocong_platform.dll"
+          $ortDllSrc = Join-Path $stage "onnxruntime.dll"
+          Assert-PeX64Dll $rustDllSrc "ocong_platform.dll"
+          Assert-PeX64Dll $ortDllSrc "onnxruntime.dll"
 
           if (Test-Path "build-resources\runtime") { Remove-Item -Recurse -Force "build-resources\runtime" }
           New-Item -ItemType Directory -Force -Path "build-resources\runtime" | Out-Null
-          Copy-Item -Force $dllSrc "build-resources\runtime\onnxruntime.dll"
+          Copy-Item -Force $rustDllSrc "build-resources\runtime\ocong_platform.dll"
+          Copy-Item -Force $ortDllSrc "build-resources\runtime\onnxruntime.dll"
           Get-ChildItem "build-resources\runtime" | Select-Object Name, Length
 
-      - name: Generate Icons, Verify Monaco Bundle & Stage Resources (ONNX Required)
+      - name: Sync Flutter Desktop Version & Run Flutter Checks
         shell: pwsh
         env:
-          REQUIRE_ONNX_RUNTIME: '1'
+          BUILD_VER: ${{ needs.prepare-version.outputs.desktop_version }}
+          BUILD_CODE: ${{ needs.prepare-version.outputs.android_version_code }}
         run: |
           $ErrorActionPreference = 'Stop'
-          npm run generate:icons
+          node ..\scripts\release\sync-flutter-version.mjs --version "$env:BUILD_VER" --build-number "$env:BUILD_CODE" --flutter-dir .
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          npm run verify:monaco
+          node ..\scripts\release\sync-flutter-version.mjs --version "$env:BUILD_VER" --build-number "$env:BUILD_CODE" --flutter-dir . --verify
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          npm run prepare:resources:strict
+          if (-not (Test-Path "windows")) {
+            flutter create --platforms=windows --org com.chatocong --project-name chat_ocong_desktop .
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          flutter pub get
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Run Desktop Migration & Regression Tests
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          npm test
+          flutter analyze --fatal-infos
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Run Rust Backend Tests (Tauri 2 Crate + ONNX Feature)
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          cargo test --manifest-path src-tauri/Cargo.toml --features onnx
+          flutter test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Build Tauri 2 Windows NSIS (.exe + ONNX Runtime)
+      - name: Build Flutter Windows Release & NSIS Installer (.exe + Rust Core + ONNX Runtime)
         id: pkg_nsis
         shell: pwsh
         env:
           BUILD_VER: ${{ needs.prepare-version.outputs.desktop_version }}
+          BUILD_CODE: ${{ needs.prepare-version.outputs.android_version_code }}
+          REQUIRE_ONNX_RUNTIME: '1'
         run: |
           $ErrorActionPreference = 'Stop'
-          if (-not (Test-Path "build\icon.ico" -PathType Leaf) -or -not (Test-Path "build\icon.png" -PathType Leaf)) {
-            throw "Icon desktop wajib hilang sebelum packaging: build\icon.ico atau build\icon.png"
-          }
-          if (-not (Test-Path "build-resources\frontend\assets\vendor\monaco\monaco-editor.bundle.js" -PathType Leaf)) {
-            throw "Staging Monaco hilang sebelum packaging: build-resources\frontend\assets\vendor\monaco\monaco-editor.bundle.js"
+          if (-not (Test-Path "build-resources\runtime\ocong_platform.dll" -PathType Leaf)) {
+            throw "Rust C-ABI v2 DLL hilang sebelum packaging: build-resources\runtime\ocong_platform.dll"
           }
           if (-not (Test-Path "build-resources\runtime\onnxruntime.dll" -PathType Leaf)) {
             throw "ONNX Runtime hilang sebelum packaging: build-resources\runtime\onnxruntime.dll"
           }
-          if (Test-Path "src-tauri\target\release\bundle") { Remove-Item -Recurse -Force "src-tauri\target\release\bundle" }
+          if (Test-Path "build\windows\x64\runner\Release") { Remove-Item -Recurse -Force "build\windows\x64\runner\Release" }
+          if (Test-Path "dist-packages") { Remove-Item -Recurse -Force "dist-packages" }
           if (Test-Path "dist-release") { Remove-Item -Recurse -Force "dist-release" }
-          node ..\scripts\release\sync-desktop-version.mjs --version "$env:BUILD_VER" --desktop-dir .
+          node ..\scripts\release\sync-flutter-version.mjs --version "$env:BUILD_VER" --build-number "$env:BUILD_CODE" --flutter-dir . --verify
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node ..\scripts\release\sync-desktop-version.mjs --version "$env:BUILD_VER" --desktop-dir . --verify
+
+          flutter build windows --release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          npx tauri build --bundles nsis --features onnx
+          $bundleDir = (Resolve-Path "build\windows\x64\runner\Release").Path
+          if (-not (Test-Path (Join-Path $bundleDir "chat_ocong_desktop.exe") -PathType Leaf)) {
+            throw "Binary chat_ocong_desktop.exe hilang di $bundleDir"
+          }
+          Copy-Item -Force "build-resources\runtime\ocong_platform.dll" (Join-Path $bundleDir "ocong_platform.dll")
+          Copy-Item -Force "build-resources\runtime\onnxruntime.dll" (Join-Path $bundleDir "onnxruntime.dll")
+
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
+            $nsisCandidate = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+            if (Test-Path $nsisCandidate) {
+              $env:PATH = "$(Split-Path $nsisCandidate -Parent);$env:PATH"
+            } else {
+              choco install nsis -y --no-progress
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              $env:PATH = "${env:ProgramFiles(x86)}\NSIS;$env:PATH"
+            }
+          }
+
+          New-Item -ItemType Directory -Force -Path "dist-packages\nsis" | Out-Null
+          $nsisOut = (Join-Path (Resolve-Path "dist-packages\nsis").Path "Chat.Ocong.Desktop_$($env:BUILD_VER)_x64-setup.exe")
+          $nsiScript = Join-Path $env:RUNNER_TEMP "chat-ocong-desktop.nsi"
+          $iconLine = ""
+          foreach ($cand in @("..\web\chat-ocong\frontend\favicon.ico", "..\web\public\favicon.ico")) {
+            if (Test-Path $cand -PathType Leaf) {
+              $iconAbs = (Resolve-Path $cand).Path
+              $iconLine = "Icon `"$iconAbs`""
+              break
+            }
+          }
+          $nsiContent = @"
+          Unicode true
+          Name "Chat Ocong Desktop"
+          OutFile "$nsisOut"
+          InstallDir "`$LOCALAPPDATA\Programs\Chat Ocong Desktop"
+          InstallDirRegKey HKCU "Software\com.chatocong.desktop" "InstallDir"
+          RequestExecutionLevel user
+          $iconLine
+          VIProductVersion "$((($env:BUILD_VER -split '-')[0])).0"
+          VIAddVersionKey "ProductName" "Chat Ocong Desktop"
+          VIAddVersionKey "CompanyName" "Chat OcongAI"
+          VIAddVersionKey "FileDescription" "Chat OcongAI Desktop (Flutter + Rust Native Core)"
+          VIAddVersionKey "ProductVersion" "$($env:BUILD_VER)"
+          Section "Install"
+            SetOutPath "`$INSTDIR"
+            File /r "$bundleDir\*.*"
+            WriteRegStr HKCU "Software\com.chatocong.desktop" "InstallDir" "`$INSTDIR"
+            WriteRegStr HKCU "Software\com.chatocong.desktop" "Version" "$($env:BUILD_VER)"
+            WriteUninstaller "`$INSTDIR\Uninstall.exe"
+            CreateShortCut "`$SMPROGRAMS\Chat Ocong Desktop.lnk" "`$INSTDIR\chat_ocong_desktop.exe"
+            CreateShortCut "`$DESKTOP\Chat Ocong Desktop.lnk" "`$INSTDIR\chat_ocong_desktop.exe"
+          SectionEnd
+          Section "Uninstall"
+            Delete "`$DESKTOP\Chat Ocong Desktop.lnk"
+            Delete "`$SMPROGRAMS\Chat Ocong Desktop.lnk"
+            RMDir /r "`$INSTDIR"
+            DeleteRegKey HKCU "Software\com.chatocong.desktop"
+          SectionEnd
+          "@
+          [System.IO.File]::WriteAllText($nsiScript, $nsiContent, [System.Text.UTF8Encoding]::new($false))
+          makensis /V2 $nsiScript
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $exes = @(Get-ChildItem -Path "src-tauri\target\release\bundle\nsis" -Filter "*.exe" -File -ErrorAction SilentlyContinue)
+          $exes = @(Get-ChildItem -Path "dist-packages\nsis" -Filter "*.exe" -File -ErrorAction SilentlyContinue)
           if ($exes.Count -ne 1 -or $exes[0].Length -eq 0) { throw "Output installer NSIS (.exe) harus tepat 1 file non-kosong (ditemukan: $($exes.Count))" }
 
-      - name: Build Tauri 2 Windows MSI (Isolated + ONNX Runtime)
+      - name: Build Flutter Windows MSI (Isolated WiX UpgradeCode)
         id: pkg_msi
         if: always() && steps.pkg_nsis.outcome == 'success'
         continue-on-error: true
         shell: pwsh
         env:
           BUILD_VER: ${{ needs.prepare-version.outputs.desktop_version }}
+          BUILD_CODE: ${{ needs.prepare-version.outputs.android_version_code }}
         run: |
           $ErrorActionPreference = 'Stop'
-          if (Test-Path "src-tauri\target\release\bundle\msi") { Remove-Item -Recurse -Force "src-tauri\target\release\bundle\msi" }
-          node ..\scripts\release\sync-desktop-version.mjs --version "$env:BUILD_VER" --desktop-dir . --verify
+          if (Test-Path "dist-packages\msi") { Remove-Item -Recurse -Force "dist-packages\msi" }
+          New-Item -ItemType Directory -Force -Path "dist-packages\msi" | Out-Null
+          node ..\scripts\release\sync-flutter-version.mjs --version "$env:BUILD_VER" --build-number "$env:BUILD_CODE" --flutter-dir . --verify
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          npx tauri build --bundles msi --features onnx
+          $bundleDir = (Resolve-Path "build\windows\x64\runner\Release").Path
+          $wixVer = ($env:BUILD_VER -split '-')[0]
+          $msiOut = (Join-Path (Resolve-Path "dist-packages\msi").Path "Chat.Ocong.Desktop_$($env:BUILD_VER)_x64_en-US.msi")
+          $wxsPath = Join-Path $env:RUNNER_TEMP "chat-ocong-desktop.wxs"
+          $wxsContent = @"
+          <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+            <Package Name="Chat Ocong Desktop"
+                     Manufacturer="Chat OcongAI"
+                     Version="$wixVer"
+                     UpgradeCode="4B2F8C91-3D6E-4A7B-9E12-8C5A0F4D7B31"
+                     Scope="perUser">
+              <MajorUpgrade DowngradeErrorMessage="A newer version of Chat Ocong Desktop is already installed." />
+              <MediaTemplate EmbedCab="yes" />
+              <StandardDirectory Id="LocalAppDataFolder">
+                <Directory Id="ProgramsFolder" Name="Programs">
+                  <Directory Id="INSTALLFOLDER" Name="Chat Ocong Desktop" />
+                </Directory>
+              </StandardDirectory>
+              <Feature Id="MainFeature" Title="Chat Ocong Desktop" Level="1">
+                <Files Include="$bundleDir\**" />
+              </Feature>
+            </Package>
+          </Wix>
+          "@
+          [System.IO.File]::WriteAllText($wxsPath, $wxsContent, [System.Text.UTF8Encoding]::new($false))
+          if (-not (Get-Command wix -ErrorAction SilentlyContinue)) {
+            dotnet tool install --global wix --version 5.0.2
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
+          }
+          wix build -arch x64 $wxsPath -o $msiOut
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $msis = @(Get-ChildItem -Path "src-tauri\target\release\bundle\msi" -Filter "*.msi" -File -ErrorAction SilentlyContinue)
+          $msis = @(Get-ChildItem -Path "dist-packages\msi" -Filter "*.msi" -File -ErrorAction SilentlyContinue)
           if ($msis.Count -ne 1 -or $msis[0].Length -eq 0) { throw "Output installer MSI (.msi) harus tepat 1 file non-kosong (ditemukan: $($msis.Count))" }
 
       - name: Prepare Flat Windows Release Staging Directory
@@ -794,9 +997,8 @@ jobs:
           New-Item -ItemType Directory -Force -Path "dist-release\status" | Out-Null
           New-Item -ItemType Directory -Force -Path "dist-release\metadata" | Out-Null
           New-Item -ItemType Directory -Force -Path "dist-release\updater-fragments" | Out-Null
-          Copy-Item "src-tauri\target\release\bundle\nsis\*.exe" "dist-release\" -ErrorAction SilentlyContinue
-          Copy-Item "src-tauri\target\release\bundle\msi\*.msi" "dist-release\" -ErrorAction SilentlyContinue
-          Copy-Item "src-tauri\target\release\bundle\latest.json" "dist-release\updater-fragments\latest-windows.json" -ErrorAction SilentlyContinue
+          Copy-Item "dist-packages\nsis\*.exe" "dist-release\" -ErrorAction SilentlyContinue
+          Copy-Item "dist-packages\msi\*.msi" "dist-release\" -ErrorAction SilentlyContinue
           $env:RELEASE_ASSETS_DIR = "dist-release"
           $env:RELEASE_UPDATER_FRAGMENTS_DIR = "dist-release\updater-fragments"
           node ..\scripts\release\generate-release-manifest.mjs --normalize-only
@@ -817,7 +1019,7 @@ jobs:
           $buildMeta = [ordered]@{
             appName = "Chat OcongAI"
             packageId = "com.chatocong.desktop"
-            runtime = "tauri-2"
+            runtime = "flutter-rust-ffi"
             version = $env:BUILD_VER
             releaseTag = $env:RELEASE_TAG
             sourceRepo = $env:SOURCE_REPO
@@ -825,7 +1027,7 @@ jobs:
             platform = "windows"
             arch = "x64"
             targets = @("nsis", "msi")
-            rustCore = "tauri-2-rust-in-process"
+            rustCore = "flutter-dart-ffi-c-abi-v2"
             ptyBackend = "rust-windows-pipe-fallback"
             supertonicRepo = $env:SUPERTONIC3_REPO
             onnxRuntimeEnabled = $ortPresent
@@ -849,7 +1051,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: chat-ocongai-windows-x64
-          path: desktop/dist-release/
+          path: flutter_desktop/dist-release/
           if-no-files-found: error
           retention-days: 14
 
@@ -859,7 +1061,7 @@ jobs:
         run: |
           $nsisOk = if (Get-ChildItem "dist-release" -Filter "*.exe" -File -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 0 }) { "success" } else { "failure" }
           $msiOk = if (Get-ChildItem "dist-release" -Filter "*.msi" -File -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 0 }) { "success" } else { "failure" }
-          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "## Windows Release Build Status (Tauri 2)"
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "## Windows Release Build Status (Flutter + Rust C-ABI v2)"
           Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- NSIS (.exe): $nsisOk"
           Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- MSI (.msi): $msiOk"
           if ($nsisOk -ne "success") {
@@ -1293,6 +1495,7 @@ jobs:
           ENABLE_ONNX: ${{ needs.build-rust-native.outputs.enable_onnx_feature || 'true' }}
           ORT_VERSION: ${{ needs.build-rust-native.outputs.ort_version || env.ORT_VERSION_DEFAULT }}
           SUPERTONIC3_REPO: ${{ env.SUPERTONIC3_REPO }}
+          RUST_CORE_LABEL: 'Flutter Dart FFI + Rust Native Core C-ABI v2 + Android JNI (libocong_platform.so)'
           RELEASE_ASSETS_DIR: release-assets
           RELEASE_STATUS_DIR: release-statuses
           RELEASE_UPDATER_FRAGMENTS_DIR: release-updater-fragments
@@ -1307,7 +1510,7 @@ jobs:
             rm -rf release-assets/updater-fragments
           fi
           rm -rf release-assets/metadata
-          # Merge Linux & Windows latest.json fragments into canonical release-assets/latest.json
+          # Verify staged Flutter desktop + Android assets and generate release-manifest.json & SHA256SUMS.txt
           ls -la release-assets/ release-statuses/ release-updater-fragments/
           node scripts/release/generate-release-manifest.mjs --normalize-filenames
           echo "=== SHA256SUMS.txt ==="
