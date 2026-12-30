@@ -273,6 +273,15 @@ jobs:
             throw new Error('app_identity.dart wajib mempertahankan WiX UpgradeCode 4B2F8C91-3D6E-4A7B-9E12-8C5A0F4D7B31.');
           }
 
+          const widgetTestPath = 'flutter_desktop/test/widget_test.dart';
+          if (!fs.existsSync(widgetTestPath)) {
+            throw new Error('flutter_desktop/test/widget_test.dart tidak ditemukan.');
+          }
+          const widgetTestSrc = fs.readFileSync(widgetTestPath, 'utf8');
+          if (!widgetTestSrc.includes('ChatOcongDesktopApp') || /\bMyApp\b/.test(widgetTestSrc)) {
+            throw new Error('widget_test.dart wajib menguji ChatOcongDesktopApp tanpa referensi MyApp.');
+          }
+
           const dartFfiPath = 'flutter_desktop/lib/ffi/ocong_rust_ffi.dart';
           const ffiHeaderPath = 'rust/crates/ocong-platform/include/ocong_platform.h';
           const flutterFfiRsPath = 'rust/crates/ocong-platform/src/flutter_ffi.rs';
