@@ -435,10 +435,9 @@ jobs:
         run: |
           set -euo pipefail
           rm -rf src-tauri/target/release/bundle dist-release
-          TAURI_VER_CFG="${RUNNER_TEMP}/tauri-version-linux.json"
-          node -e "require('node:fs').writeFileSync(process.argv[1], JSON.stringify({ version: process.argv[2] }))" "$TAURI_VER_CFG" "$BUILD_VER"
-          npx tauri build --bundles appimage,deb,rpm --features onnx --config "$TAURI_VER_CFG"
-          rm -f "$TAURI_VER_CFG"
+          node ../scripts/release/sync-desktop-version.mjs --version "$BUILD_VER" --desktop-dir .
+          node ../scripts/release/sync-desktop-version.mjs --version "$BUILD_VER" --desktop-dir . --verify
+          npx tauri build --bundles appimage,deb,rpm --features onnx
 
           for dir in appimage deb rpm; do
             ls -lh "src-tauri/target/release/bundle/${dir}/" 2>/dev/null || true
@@ -452,6 +451,11 @@ jobs:
             fi
             DEB_FILE="${DEB_FILES[0]}"
             dpkg-deb -I "$DEB_FILE"
+            DEB_VER="$(dpkg-deb -f "$DEB_FILE" Version | tr -d '[:space:]')"
+            if [ "$DEB_VER" != "$BUILD_VER" ]; then
+              echo "::error::Versi paket DEB ($DEB_VER) tidak cocok dengan BUILD_VER ($BUILD_VER)."
+              exit 1
+            fi
             DEB_CONTENTS="$(dpkg-deb -c "$DEB_FILE")"
             printf '%s\n' "$DEB_CONTENTS" | grep -Fq "chat-ocong-desktop" || { echo "::error::Binary chat-ocong-desktop hilang dari DEB"; exit 1; }
             printf '%s\n' "$DEB_CONTENTS" | grep -Eq '\.desktop$' || { echo "::error::Entry .desktop hilang dari DEB"; exit 1; }
@@ -466,6 +470,11 @@ jobs:
             fi
             RPM_FILE="${RPM_FILES[0]}"
             rpm -qip "$RPM_FILE"
+            RPM_VER="$(rpm -qp --queryformat '%{VERSION}' "$RPM_FILE" | tr -d '[:space:]')"
+            if [ "$RPM_VER" != "$BUILD_VER" ]; then
+              echo "::error::Versi paket RPM ($RPM_VER) tidak cocok dengan BUILD_VER ($BUILD_VER)."
+              exit 1
+            fi
             RPM_CONTENTS="$(rpm -qlp "$RPM_FILE")"
             printf '%s\n' "$RPM_CONTENTS" | grep -Fq "chat-ocong-desktop" || { echo "::error::Binary chat-ocong-desktop hilang dari RPM"; exit 1; }
             printf '%s\n' "$RPM_CONTENTS" | grep -Eq '\.desktop$' || { echo "::error::Entry .desktop hilang dari RPM"; exit 1; }
@@ -745,10 +754,11 @@ jobs:
           }
           if (Test-Path "src-tauri\target\release\bundle") { Remove-Item -Recurse -Force "src-tauri\target\release\bundle" }
           if (Test-Path "dist-release") { Remove-Item -Recurse -Force "dist-release" }
-          $cfgPath = Join-Path $env:RUNNER_TEMP "tauri-version-win.json"
-          node -e "require('node:fs').writeFileSync(process.argv[1], JSON.stringify({ version: process.argv[2] }))" $cfgPath $env:BUILD_VER
+          node ..\scripts\release\sync-desktop-version.mjs --version "$env:BUILD_VER" --desktop-dir .
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          npx tauri build --bundles nsis --features onnx --config $cfgPath
+          node ..\scripts\release\sync-desktop-version.mjs --version "$env:BUILD_VER" --desktop-dir . --verify
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npx tauri build --bundles nsis --features onnx
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $exes = @(Get-ChildItem -Path "src-tauri\target\release\bundle\nsis" -Filter "*.exe" -File -ErrorAction SilentlyContinue)
           if ($exes.Count -ne 1 -or $exes[0].Length -eq 0) { throw "Output installer NSIS (.exe) harus tepat 1 file non-kosong (ditemukan: $($exes.Count))" }
@@ -763,12 +773,9 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           if (Test-Path "src-tauri\target\release\bundle\msi") { Remove-Item -Recurse -Force "src-tauri\target\release\bundle\msi" }
-          $cfgPath = Join-Path $env:RUNNER_TEMP "tauri-version-win.json"
-          if (-not (Test-Path $cfgPath -PathType Leaf)) {
-            node -e "require('node:fs').writeFileSync(process.argv[1], JSON.stringify({ version: process.argv[2] }))" $cfgPath $env:BUILD_VER
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-          npx tauri build --bundles msi --features onnx --config $cfgPath
+          node ..\scripts\release\sync-desktop-version.mjs --version "$env:BUILD_VER" --desktop-dir . --verify
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npx tauri build --bundles msi --features onnx
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $msis = @(Get-ChildItem -Path "src-tauri\target\release\bundle\msi" -Filter "*.msi" -File -ErrorAction SilentlyContinue)
           if ($msis.Count -ne 1 -or $msis[0].Length -eq 0) { throw "Output installer MSI (.msi) harus tepat 1 file non-kosong (ditemukan: $($msis.Count))" }
