@@ -434,6 +434,7 @@ jobs:
           BUILD_VER: ${{ needs.prepare-version.outputs.desktop_version }}
         run: |
           set -euo pipefail
+          rm -rf src-tauri/target/release/bundle dist-release
           TAURI_VER_CFG="${RUNNER_TEMP}/tauri-version-linux.json"
           node -e "require('node:fs').writeFileSync(process.argv[1], JSON.stringify({ version: process.argv[2] }))" "$TAURI_VER_CFG" "$BUILD_VER"
           npx tauri build --bundles appimage,deb,rpm --features onnx --config "$TAURI_VER_CFG"
@@ -443,8 +444,13 @@ jobs:
             ls -lh "src-tauri/target/release/bundle/${dir}/" 2>/dev/null || true
           done
 
-          DEB_FILE="$(ls -1 src-tauri/target/release/bundle/deb/*.deb 2>/dev/null | head -n 1 || true)"
-          if [ -n "$DEB_FILE" ] && [ -s "$DEB_FILE" ]; then
+          DEB_FILES=(src-tauri/target/release/bundle/deb/*.deb)
+          if [ -e "${DEB_FILES[0]}" ]; then
+            if [ "${#DEB_FILES[@]}" -ne 1 ]; then
+              echo "::error::Terdeteksi lebih dari satu file DEB di output build (${DEB_FILES[*]}). Bersihkan cache bundle terlebih dahulu."
+              exit 1
+            fi
+            DEB_FILE="${DEB_FILES[0]}"
             dpkg-deb -I "$DEB_FILE"
             DEB_CONTENTS="$(dpkg-deb -c "$DEB_FILE")"
             printf '%s\n' "$DEB_CONTENTS" | grep -Fq "chat-ocong-desktop" || { echo "::error::Binary chat-ocong-desktop hilang dari DEB"; exit 1; }
@@ -452,8 +458,13 @@ jobs:
             printf '%s\n' "$DEB_CONTENTS" | grep -Fq "libonnxruntime.so" || { echo "::error::libonnxruntime.so hilang dari DEB"; exit 1; }
           fi
 
-          RPM_FILE="$(ls -1 src-tauri/target/release/bundle/rpm/*.rpm 2>/dev/null | head -n 1 || true)"
-          if [ -n "$RPM_FILE" ] && [ -s "$RPM_FILE" ]; then
+          RPM_FILES=(src-tauri/target/release/bundle/rpm/*.rpm)
+          if [ -e "${RPM_FILES[0]}" ]; then
+            if [ "${#RPM_FILES[@]}" -ne 1 ]; then
+              echo "::error::Terdeteksi lebih dari satu file RPM di output build (${RPM_FILES[*]}). Bersihkan cache bundle terlebih dahulu."
+              exit 1
+            fi
+            RPM_FILE="${RPM_FILES[0]}"
             rpm -qip "$RPM_FILE"
             RPM_CONTENTS="$(rpm -qlp "$RPM_FILE")"
             printf '%s\n' "$RPM_CONTENTS" | grep -Fq "chat-ocong-desktop" || { echo "::error::Binary chat-ocong-desktop hilang dari RPM"; exit 1; }
@@ -469,11 +480,13 @@ jobs:
           SOURCE_SHA: ${{ needs.prepare-version.outputs.source_sha }}
           ORT_VER: ${{ needs.build-rust-native.outputs.ort_version || env.ORT_VERSION_DEFAULT }}
         run: |
+          rm -rf dist-release
           mkdir -p dist-release/status dist-release/metadata dist-release/updater-fragments
           cp src-tauri/target/release/bundle/appimage/*.AppImage dist-release/ 2>/dev/null || true
           cp src-tauri/target/release/bundle/deb/*.deb dist-release/ 2>/dev/null || true
           cp src-tauri/target/release/bundle/rpm/*.rpm dist-release/ 2>/dev/null || true
           cp src-tauri/target/release/bundle/latest.json dist-release/updater-fragments/latest-linux.json 2>/dev/null || true
+          RELEASE_ASSETS_DIR=dist-release RELEASE_UPDATER_FRAGMENTS_DIR=dist-release/updater-fragments node ../scripts/release/generate-release-manifest.mjs --normalize-only
           APPIMAGE_OK=$(find dist-release -maxdepth 1 -type f -name '*.AppImage' -size +0c 2>/dev/null | grep -q . && echo success || echo failure)
           DEB_OK=$(find dist-release -maxdepth 1 -type f -name '*.deb' -size +0c 2>/dev/null | grep -q . && echo success || echo failure)
           RPM_OK=$(find dist-release -maxdepth 1 -type f -name '*.rpm' -size +0c 2>/dev/null | grep -q . && echo success || echo failure)
@@ -540,18 +553,36 @@ jobs:
 
       - name: Verify All Linux Targets Succeeded
         if: ${{ !cancelled() && steps.pkg_tauri_linux.outcome != 'skipped' }}
+        env:
+          BUILD_VER: ${{ needs.prepare-version.outputs.desktop_version }}
         run: |
-          APPIMAGE_OK=$(find dist-release -maxdepth 1 -type f -name '*.AppImage' -size +0c 2>/dev/null | grep -q . && echo success || echo failure)
-          DEB_OK=$(find dist-release -maxdepth 1 -type f -name '*.deb' -size +0c 2>/dev/null | grep -q . && echo success || echo failure)
-          RPM_OK=$(find dist-release -maxdepth 1 -type f -name '*.rpm' -size +0c 2>/dev/null | grep -q . && echo success || echo failure)
+          APPIMAGE_COUNT=$(find dist-release -maxdepth 1 -type f -name '*.AppImage' -size +0c 2>/dev/null | wc -l | tr -d '[:space:]')
+          DEB_COUNT=$(find dist-release -maxdepth 1 -type f -name '*.deb' -size +0c 2>/dev/null | wc -l | tr -d '[:space:]')
+          RPM_COUNT=$(find dist-release -maxdepth 1 -type f -name '*.rpm' -size +0c 2>/dev/null | wc -l | tr -d '[:space:]')
+          APPIMAGE_OK=$([ "$APPIMAGE_COUNT" -eq 1 ] && echo success || echo failure)
+          DEB_OK=$([ "$DEB_COUNT" -eq 1 ] && echo success || echo failure)
+          RPM_OK=$([ "$RPM_COUNT" -eq 1 ] && echo success || echo failure)
           echo "## Linux Release Build Status (Tauri 2)" >> "$GITHUB_STEP_SUMMARY"
-          echo "- AppImage: ${APPIMAGE_OK}" >> "$GITHUB_STEP_SUMMARY"
-          echo "- DEB: ${DEB_OK}" >> "$GITHUB_STEP_SUMMARY"
-          echo "- RPM: ${RPM_OK}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- AppImage: ${APPIMAGE_OK} (count=${APPIMAGE_COUNT})" >> "$GITHUB_STEP_SUMMARY"
+          echo "- DEB: ${DEB_OK} (count=${DEB_COUNT})" >> "$GITHUB_STEP_SUMMARY"
+          echo "- RPM: ${RPM_OK} (count=${RPM_COUNT})" >> "$GITHUB_STEP_SUMMARY"
           if [ "${APPIMAGE_OK}" != "success" ] || [ "${DEB_OK}" != "success" ] || [ "${RPM_OK}" != "success" ]; then
-            echo "::error::Target Linux Tauri 2 gagal (AppImage=${APPIMAGE_OK}, DEB=${DEB_OK}, RPM=${RPM_OK})."
+            echo "::error::Target Linux Tauri 2 gagal atau duplikat (AppImage=${APPIMAGE_COUNT}, DEB=${DEB_COUNT}, RPM=${RPM_COUNT})."
             exit 1
           fi
+          node -e '
+            const fs = require("node:fs");
+            import("../scripts/release/generate-release-manifest.mjs").then(({ extractVersionFromInstallerFilename: extractVer }) => {
+              const expected = String(process.env.BUILD_VER || "").replace(/^v/i, "");
+              for (const f of fs.readdirSync("dist-release")) {
+                if (!/\.(AppImage|deb|rpm)$/i.test(f)) continue;
+                const v = extractVer(f);
+                if (v && expected && v !== expected) {
+                  throw new Error(`Installer Linux basi/tidak cocok: ${f} (${v} != ${expected})`);
+                }
+              }
+            }).catch((err) => { console.error("::error::" + err.message); process.exit(1); });
+          '
 
   build-desktop-windows:
     name: Build Windows Desktop (Tauri 2 — NSIS EXE + Isolated MSI)
@@ -712,13 +743,15 @@ jobs:
           if (-not (Test-Path "build-resources\runtime\onnxruntime.dll" -PathType Leaf)) {
             throw "ONNX Runtime hilang sebelum packaging: build-resources\runtime\onnxruntime.dll"
           }
+          if (Test-Path "src-tauri\target\release\bundle") { Remove-Item -Recurse -Force "src-tauri\target\release\bundle" }
+          if (Test-Path "dist-release") { Remove-Item -Recurse -Force "dist-release" }
           $cfgPath = Join-Path $env:RUNNER_TEMP "tauri-version-win.json"
           node -e "require('node:fs').writeFileSync(process.argv[1], JSON.stringify({ version: process.argv[2] }))" $cfgPath $env:BUILD_VER
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npx tauri build --bundles nsis --features onnx --config $cfgPath
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $exe = Get-ChildItem -Path "src-tauri\target\release\bundle\nsis" -Filter "*.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
-          if (-not $exe -or $exe.Length -eq 0) { throw "Installer NSIS (.exe) Tauri 2 gagal dibuat atau kosong" }
+          $exes = @(Get-ChildItem -Path "src-tauri\target\release\bundle\nsis" -Filter "*.exe" -File -ErrorAction SilentlyContinue)
+          if ($exes.Count -ne 1 -or $exes[0].Length -eq 0) { throw "Output installer NSIS (.exe) harus tepat 1 file non-kosong (ditemukan: $($exes.Count))" }
 
       - name: Build Tauri 2 Windows MSI (Isolated + ONNX Runtime)
         id: pkg_msi
@@ -729,6 +762,7 @@ jobs:
           BUILD_VER: ${{ needs.prepare-version.outputs.desktop_version }}
         run: |
           $ErrorActionPreference = 'Stop'
+          if (Test-Path "src-tauri\target\release\bundle\msi") { Remove-Item -Recurse -Force "src-tauri\target\release\bundle\msi" }
           $cfgPath = Join-Path $env:RUNNER_TEMP "tauri-version-win.json"
           if (-not (Test-Path $cfgPath -PathType Leaf)) {
             node -e "require('node:fs').writeFileSync(process.argv[1], JSON.stringify({ version: process.argv[2] }))" $cfgPath $env:BUILD_VER
@@ -736,8 +770,8 @@ jobs:
           }
           npx tauri build --bundles msi --features onnx --config $cfgPath
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $msi = Get-ChildItem -Path "src-tauri\target\release\bundle\msi" -Filter "*.msi" -ErrorAction SilentlyContinue | Select-Object -First 1
-          if (-not $msi -or $msi.Length -eq 0) { throw "Installer MSI (.msi) Tauri 2 gagal dibuat atau kosong" }
+          $msis = @(Get-ChildItem -Path "src-tauri\target\release\bundle\msi" -Filter "*.msi" -File -ErrorAction SilentlyContinue)
+          if ($msis.Count -ne 1 -or $msis[0].Length -eq 0) { throw "Output installer MSI (.msi) harus tepat 1 file non-kosong (ditemukan: $($msis.Count))" }
 
       - name: Prepare Flat Windows Release Staging Directory
         if: ${{ !cancelled() && steps.pkg_nsis.outcome != 'skipped' }}
@@ -748,14 +782,24 @@ jobs:
           SOURCE_SHA: ${{ needs.prepare-version.outputs.source_sha }}
           ORT_VER: ${{ needs.build-rust-native.outputs.ort_version || env.ORT_VERSION_DEFAULT }}
         run: |
+          $ErrorActionPreference = 'Stop'
+          if (Test-Path "dist-release") { Remove-Item -Recurse -Force "dist-release" }
           New-Item -ItemType Directory -Force -Path "dist-release\status" | Out-Null
           New-Item -ItemType Directory -Force -Path "dist-release\metadata" | Out-Null
           New-Item -ItemType Directory -Force -Path "dist-release\updater-fragments" | Out-Null
           Copy-Item "src-tauri\target\release\bundle\nsis\*.exe" "dist-release\" -ErrorAction SilentlyContinue
           Copy-Item "src-tauri\target\release\bundle\msi\*.msi" "dist-release\" -ErrorAction SilentlyContinue
           Copy-Item "src-tauri\target\release\bundle\latest.json" "dist-release\updater-fragments\latest-windows.json" -ErrorAction SilentlyContinue
-          $nsisOk = if (Get-ChildItem "dist-release" -Filter "*.exe" -File -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 0 }) { "success" } else { "failure" }
-          $msiOk = if (Get-ChildItem "dist-release" -Filter "*.msi" -File -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 0 }) { "success" } else { "failure" }
+          $env:RELEASE_ASSETS_DIR = "dist-release"
+          $env:RELEASE_UPDATER_FRAGMENTS_DIR = "dist-release\updater-fragments"
+          node ..\scripts\release\generate-release-manifest.mjs --normalize-only
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exeFiles = @(Get-ChildItem "dist-release" -Filter "*.exe" -File -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 0 })
+          $msiFiles = @(Get-ChildItem "dist-release" -Filter "*.msi" -File -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 0 })
+          if ($exeFiles.Count -gt 1) { throw "Terdeteksi lebih dari satu installer NSIS (.exe) di dist-release: $($exeFiles.Name -join ', ')" }
+          if ($msiFiles.Count -gt 1) { throw "Terdeteksi lebih dari satu installer MSI (.msi) di dist-release: $($msiFiles.Name -join ', ')" }
+          $nsisOk = if ($exeFiles.Count -eq 1) { "success" } else { "failure" }
+          $msiOk = if ($msiFiles.Count -eq 1) { "success" } else { "failure" }
           $ortPresent = (Test-Path "build-resources\runtime\onnxruntime.dll" -PathType Leaf) -and ((Get-Item "build-resources\runtime\onnxruntime.dll").Length -gt 0)
           $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
           $statusObj = @{
@@ -1046,6 +1090,7 @@ jobs:
           done
           echo "APK_NATIVE_LIBS_VERIFIED=arm64-v8a,armeabi-v7a (libocong_platform.so + libonnxruntime.so)"
 
+          rm -rf dist-release
           mkdir -p dist-release/status dist-release/metadata
           APK_FILENAME="chat-ocong-v${APK_NAME}.apk"
           cp "$RELEASE_APK" "dist-release/${APK_FILENAME}"
@@ -1244,6 +1289,7 @@ jobs:
           RELEASE_ASSETS_DIR: release-assets
           RELEASE_STATUS_DIR: release-statuses
           RELEASE_UPDATER_FRAGMENTS_DIR: release-updater-fragments
+          NORMALIZE_GITHUB_FILENAMES: 'true'
         run: |
           if [ -d release-assets/status ]; then
             mv release-assets/status/*.json release-statuses/ 2>/dev/null || true
@@ -1256,7 +1302,7 @@ jobs:
           rm -rf release-assets/metadata
           # Merge Linux & Windows latest.json fragments into canonical release-assets/latest.json
           ls -la release-assets/ release-statuses/ release-updater-fragments/
-          node scripts/release/generate-release-manifest.mjs
+          node scripts/release/generate-release-manifest.mjs --normalize-filenames
           echo "=== SHA256SUMS.txt ==="
           cat release-assets/SHA256SUMS.txt
           echo "=== release-manifest.json ==="
@@ -1308,6 +1354,13 @@ jobs:
 
           UPLOADED_COUNT=0
           PRESERVED_COUNT=0
+          DELETED_STALE_COUNT=0
+          EXISTING_JSON="${RUNNER_TEMP}/existing-release.json"
+          UPLOAD_LIST="${RUNNER_TEMP}/upload-files.txt"
+          STALE_LIST="${RUNNER_TEMP}/stale-assets-to-delete.json"
+          POST_UPLOAD_JSON="${RUNNER_TEMP}/post-upload-release.json"
+          FINAL_JSON="${RUNNER_TEMP}/final-release.json"
+          trap 'rm -f "$EXISTING_JSON" "$UPLOAD_LIST" "$STALE_LIST" "$POST_UPLOAD_JSON" "$FINAL_JSON"' EXIT
 
           if gh release view "$RELEASE_TAG" --repo "$RELEASE_REPO" >/dev/null 2>&1; then
             if [ "${ALLOW_OVERWRITE:-false}" != "true" ]; then
@@ -1315,16 +1368,13 @@ jobs:
               exit 1
             fi
 
-            EXISTING_JSON="${RUNNER_TEMP}/existing-release.json"
-            UPLOAD_LIST="${RUNNER_TEMP}/upload-files.txt"
             gh api "repos/${RELEASE_REPO}/releases/tags/${RELEASE_TAG}" > "$EXISTING_JSON"
-            PLAN_OUTPUT="$(EXISTING_RELEASE_JSON_FILE="$EXISTING_JSON" UPLOAD_PLAN_LIST_FILE="$UPLOAD_LIST" node scripts/release/plan-release-upload.mjs)"
+            PLAN_OUTPUT="$(EXPECTED_RELEASE_TAG="$RELEASE_TAG" EXISTING_RELEASE_JSON_FILE="$EXISTING_JSON" UPLOAD_PLAN_LIST_FILE="$UPLOAD_LIST" STALE_DELETE_LIST_FILE="$STALE_LIST" node scripts/release/plan-release-upload.mjs)"
             echo "=== Release Upload Plan ==="
             printf '%s\n' "$PLAN_OUTPUT"
 
             mapfile -t TO_UPLOAD < <(grep -v '^[[:space:]]*$' "$UPLOAD_LIST" || true)
             PRESERVED_COUNT="$(node -e "const d=JSON.parse(process.argv[1]);process.stdout.write(String(d.unchangedCount||0));" "$PLAN_OUTPUT")"
-            rm -f "$EXISTING_JSON" "$UPLOAD_LIST"
 
             if [ "${#TO_UPLOAD[@]}" -gt 0 ]; then
               gh release upload "$RELEASE_TAG" "${TO_UPLOAD[@]}" --repo "$RELEASE_REPO" --clobber
@@ -1332,6 +1382,29 @@ jobs:
             else
               echo "Semua asset rilis yang sudah ada identik; tidak ada asset yang perlu diunggah ulang."
             fi
+
+            # Verify every manifest asset & metadata exists remotely with matching size/digest BEFORE deleting stale assets
+            gh api "repos/${RELEASE_REPO}/releases/tags/${RELEASE_TAG}" > "$POST_UPLOAD_JSON"
+            EXPECTED_RELEASE_TAG="$RELEASE_TAG" EXISTING_RELEASE_JSON_FILE="$POST_UPLOAD_JSON" node scripts/release/plan-release-upload.mjs --verify-remote
+
+            # Safe post-verification cleanup: delete ONLY allowlist-excluded stale assets on THIS release tag
+            while IFS=$'\t' read -r ASSET_ID ASSET_NAME; do
+              [ -n "${ASSET_NAME:-}" ] || continue
+              if [[ "${ASSET_ID:-}" =~ ^[0-9]+$ ]]; then
+                echo "Menghapus stale asset dari ${RELEASE_TAG}: ${ASSET_NAME} (id=${ASSET_ID})"
+                gh api -X DELETE "repos/${RELEASE_REPO}/releases/assets/${ASSET_ID}"
+              else
+                echo "Menghapus stale asset dari ${RELEASE_TAG}: ${ASSET_NAME}"
+                gh release delete-asset "$RELEASE_TAG" "$ASSET_NAME" --repo "$RELEASE_REPO" --yes
+              fi
+              DELETED_STALE_COUNT=$((DELETED_STALE_COUNT + 1))
+            done < <(node -e '
+              const fs = require("node:fs");
+              const items = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+              for (const item of items) {
+                console.log(`${item.id ?? ""}\t${item.name}`);
+              }
+            ' "$STALE_LIST")
 
             gh release edit "$RELEASE_TAG" \
               --repo "$RELEASE_REPO" \
@@ -1347,6 +1420,10 @@ jobs:
             UPLOADED_COUNT="${#UPLOAD_ASSETS[@]}"
           fi
 
+          # Final strict verification: confirm all audited assets exist remotely and zero stale assets remain
+          gh api "repos/${RELEASE_REPO}/releases/tags/${RELEASE_TAG}" > "$FINAL_JSON"
+          EXPECTED_RELEASE_TAG="$RELEASE_TAG" EXISTING_RELEASE_JSON_FILE="$FINAL_JSON" node scripts/release/plan-release-upload.mjs --verify-remote --require-clean
+
           echo "## Published Release Summary" >> "$GITHUB_STEP_SUMMARY"
           echo "- Release URL: https://github.com/${RELEASE_REPO}/releases/tag/${RELEASE_TAG}" >> "$GITHUB_STEP_SUMMARY"
           echo "- Source Commit: \`${{ needs.prepare-version.outputs.source_sha }}\`" >> "$GITHUB_STEP_SUMMARY"
@@ -1354,3 +1431,4 @@ jobs:
           echo "- Audited total files: ${#UPLOAD_ASSETS[@]}" >> "$GITHUB_STEP_SUMMARY"
           echo "- Uploaded files: ${UPLOADED_COUNT}" >> "$GITHUB_STEP_SUMMARY"
           echo "- Preserved identical files: ${PRESERVED_COUNT}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Deleted stale assets: ${DELETED_STALE_COUNT}" >> "$GITHUB_STEP_SUMMARY"
